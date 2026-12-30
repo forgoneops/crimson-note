@@ -1,0 +1,206 @@
+namespace crimson_note.index
+
+@derive(Copy)
+pub struct Posting {
+    pub page: u64
+    pub weight: u64
+    pub offset: u64
+}
+
+pub struct Document {
+    pub id: u64
+    pub title: str
+    pub content: str
+    pub tags: Vec<str>
+}
+
+@derive(std.Json)
+struct Reference {
+    id: u64
+    title: str
+}
+
+@derive(std.Json)
+struct Broken {
+    id: u64
+    title: str
+    target: str
+}
+
+@derive(std.Json)
+struct Health {
+    orphans: Vec<Reference>
+    broken: Vec<Broken>
+    untagged: Vec<Reference>
+    duplicates: Vec<Reference>
+}
+
+@derive(std.Json)
+struct Brief {
+    pages: u64
+    terms: u64
+    tags: Vec<str>
+    active: Vec<Reference>
+    orphans: u64
+    broken: u64
+    untagged: u64
+    duplicates: u64
+}
+
+pub struct Index {
+    pub docs: Vec<Document>
+    pub terms: Map<str, u64>
+    pub lists: Vec<Vec<Posting>>
+    health: Health
+    active: Vec<Reference>
+    frequency: Map<str, u64>
+}
+
+const TITLE_WEIGHT: u64 = 12
+
+priv fn stop(term: str) -> bool {
+    term is "a" | "an" | "and" | "are" | "as" | "at" | "be" | "by" | "for" | "from" | "how" | "i" | "in" | "is" | "it" | "me" | "my" | "of" | "on" | "or" | "please" | "that" | "the" | "this" | "to" | "was" | "we" | "what" | "with" | "you"
+}
+
+// Pages arrive in order, so only the tail can refer to this page. Keep the
+// strongest field per term: repeating a word cannot outrank a title match.
+priv fn record(mut idx: Index, term: str, weight: u64, offset: u64) {
+    if stop(term) { return }
+    let slot = idx.terms.get(term) ?? idx.lists.len()
+    if slot == idx.lists.len() {
+        idx.terms.insert(term.clone(), slot)
+        idx.lists.push([])
+    }
+    let n = idx.lists[slot].len()
+    let page = idx.docs.len()
+    let hit = Posting { page: page, weight: weight, offset: offset }
+    if n > 0 && idx.lists[slot][n - 1].page == page {
+        if idx.lists[slot][n - 1].weight < weight { idx.lists[slot][n - 1] = hit }
+    } else {
+        idx.lists[slot].push(hit)
+    }
+}
+
+// Compute byte offsets on the original text, not its case-folded copy.
+priv fn words(mut idx: Index, text: str, weight: u64, base: u64) {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 96 {
+            let end = text.find_from("`", i + 1) ?? text.len()
+            if end < text.len() { i = end + 1; continue }
+        }
+        if !crimson_note.graph.word(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && crimson_note.graph.word(text.byte(i)) { i += 1 }
+        let offset = if weight == TITLE_WEIGHT { 0u64 } else { base + start }
+        record(mut idx, std.text.lower(text[start..i]), weight, offset)
+    }
+}
+
+priv fn heading(line: str) -> bool {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 35 { i += 1 }
+    i > 0 && i <= 6 && i < line.len() && line.byte(i) == 32
+}
+
+priv fn reference(p: crimson_note.store.Page) -> Reference {
+    Reference { id: p.id, title: p.title.clone() }
+}
+
+priv fn connect(mut linked: Set<u64>, source: u64, target: u64) {
+    if target != 0 && source != target {
+        let _ = linked.insert(source)
+        let _ = linked.insert(target)
+    }
+}
+
+pub fn build(book: crimson_note.store.Book) -> Index {
+    let ids = crimson_note.graph.titles(book)
+    let linked = Set.new<u64>()
+    let idx = Index { docs: [], terms: [], lists: [], frequency: [], active: [],
+        health: Health { orphans: [], broken: [], untagged: [], duplicates: [] } }
+    for p in book.pages {
+        if (ids.get(std.text.lower(p.title.trim())) ?? 0) != p.id { idx.health.duplicates.push(reference(p)) }
+        if p.status == "In Progress" && idx.active.len() < 4 { idx.active.push(reference(p)) }
+        connect(mut linked, p.id, p.parent)
+        words(mut idx, p.title, TITLE_WEIGHT, 0)
+        let tags = Vec.new<str>()
+        let seen = Set.new<str>()
+        let missing = Set.new<str>()
+        let fenced = false
+        let offset = 0u64
+        for line in p.content.split("\n") {
+            let base = offset
+            offset += line.len() + 1
+            let trimmed = line.trim()
+            if trimmed.starts_with("```") { fenced = !fenced; continue }
+            if fenced { continue }
+            let weight = if heading(trimmed) { 6u64 } else { 1u64 }
+            let start = 0u64
+            for mark in crimson_note.graph.scan(line) {
+                words(mut idx, line[start..mark.start], weight, base + start)
+                let strength = if mark.tag { 9u64 } else { 4u64 }
+                words(mut idx, line[mark.start..mark.end], strength, base + mark.start)
+                start = mark.end
+                if mark.tag {
+                    if seen.insert(mark.name.clone()) {
+                        tags.push(mark.name.clone())
+                        let count = idx.frequency.get(mark.name) ?? 0
+                        idx.frequency.insert(mark.name.clone(), count + 1)
+                    }
+                } else {
+                    let key = std.text.lower(mark.name)
+                    let target = ids.get(key) ?? 0
+                    if target == 0 && missing.insert(move key) {
+                        idx.health.broken.push(Broken { id: p.id, title: p.title.clone(), target: mark.name.clone() })
+                    }
+                    connect(mut linked, p.id, target)
+                }
+            }
+            words(mut idx, line[start..line.len()], weight, base + start)
+        }
+        if tags.is_empty() { idx.health.untagged.push(reference(p)) }
+        idx.docs.push(Document { id: p.id, title: p.title.clone(), content: p.content.clone(), tags: move tags })
+    }
+    // Orphans have no hierarchy edge and no resolved link to another page in either direction.
+    for p in book.pages {
+        if !linked.contains(p.id) { idx.health.orphans.push(reference(p)) }
+    }
+    idx
+}
+
+pub fn brain_lint(idx: Index) -> str {
+    std.json.encode(idx.health)
+}
+
+pub fn brain_prime(idx: Index) -> str {
+    let tags = Vec.new<str>()
+    for tag in idx.frequency.keys_view() {
+        if tag.len() <= 96 { tags.push(tag.clone()) }
+    }
+    tags.sort_by { a, b =>
+        let left = idx.frequency.get(a) ?? 0
+        let right = idx.frequency.get(b) ?? 0
+        if left == right { a.cmp(b) } else { right.cmp(left) }
+    }
+    std.json.encode(Brief { pages: idx.docs.len(), terms: idx.terms.len(), tags: tags.slice(0, std.num.min(tags.len(), 5)),
+        active: idx.active.clone(), orphans: idx.health.orphans.len(), broken: idx.health.broken.len(),
+        untagged: idx.health.untagged.len(), duplicates: idx.health.duplicates.len() })
+}
+
+test "brain_lint uses graph resolution, deduplicates targets and ignores code and self links" {
+    let book = crimson_note.store.Book { next: 4, pages: [
+        crimson_note.store.Page { id: 1, parent: 0, rev: 1, title: "Index", content: "[[index]] [[Lost]] [[lost]] `#ignore`\n```\n[[Other]] #skip\n```" },
+        crimson_note.store.Page { id: 2, parent: 0, rev: 1, title: "Other", content: "#Green #green" },
+        crimson_note.store.Page { id: 3, parent: 2, rev: 1, title: " other ", content: "#green" }
+    ] }
+    let idx = build(book)
+    let health = std.json.decode<Health>(brain_lint(idx))?
+    assert health.orphans.len() == 1 && health.orphans[0].id == 1
+    assert health.broken.len() == 1 && health.broken[0].target == "Lost"
+    assert health.duplicates.len() == 1 && health.duplicates[0].id == 3
+    assert health.untagged.len() == 1 && health.untagged[0].id == 1
+    let brief = std.json.decode<Brief>(brain_prime(idx))?
+    assert brief.pages == 3 && brief.tags.len() == 1 && brief.tags[0] == "#green"
+    assert !idx.terms.contains("ignore") && !idx.terms.contains("skip")
+}

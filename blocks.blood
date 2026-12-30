@@ -1,0 +1,57 @@
+namespace crimson_note.blocks
+
+@derive(std.Json)
+struct Block {
+    kind: str
+    text: str
+    line: u64
+}
+
+priv fn block(kind: str, text: str, line: u64) -> Block {
+    Block { kind: kind.clone(), text: text.clone(), line: line }
+}
+
+priv fn parse(line: str, n: u64) -> Block {
+    if line == "---" { return block("hr", "", n) }
+    if line.starts_with("|") && line.ends_with("|") && line.len() > 2 { return block("row", line[1..(line.len() - 1)].clone(), n) }
+    if line.starts_with("- [ ] ") { return block("todo", line[6..line.len()].clone(), n) }
+    if line.starts_with("- [x] ") || line.starts_with("- [X] ") { return block("done", line[6..line.len()].clone(), n) }
+    if line.starts_with("### ") { return block("h4", line[4..line.len()].clone(), n) }
+    if line.starts_with("## ") { return block("h3", line[3..line.len()].clone(), n) }
+    if line.starts_with("# ") { return block("h2", line[2..line.len()].clone(), n) }
+    if line.starts_with("> ") { return block("blockquote", line[2..line.len()].clone(), n) }
+    if line.starts_with("- ") { return block("li", line[2..line.len()].clone(), n) }
+    block("p", line, n)
+}
+
+pub fn render(source: str) -> str {
+    let blocks = Vec.new<Block>()
+    let code = false
+    let buf = std.bytes.Bytes.new()
+    let lines = source.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("```") {
+            if code {
+                blocks.push(block("pre", buf.to_str() ?? "", i))
+                buf.clear()
+            }
+            code = !code
+        } else if code {
+            buf.push_str(lines[i])
+            buf.push_str("\n")
+        } else if !line.is_empty() {
+            blocks.push(parse(line, i))
+        }
+    }
+    if code { blocks.push(block("pre", buf.to_str() ?? "", lines.len())) }
+    std.json.encode(blocks)
+}
+
+test "source positions survive blank lines and literal code" {
+    let parsed = render("# Title\n\n- [x] Done\n```\n  > literal\n```")
+    assert parsed.contains("\"line\":2")
+    assert parsed.contains("\"done\"")
+    assert parsed.contains("  > literal")
+    assert !parsed.contains("blockquote")
+}

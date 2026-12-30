@@ -1,0 +1,70 @@
+namespace crimson_note.commands
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cmd = if args.is_empty() { "help" } else { args[0].clone() }
+    if cmd == "mcp" || cmd == "serve" || cmd == "export-md" {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let dir = if home.is_empty() { "" } else { std.path.join(home, ".local/share/crimson-note") }
+        let output = ""
+        let port = 8092u64
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--data-dir" && i + 1 < args.len() {
+                i = i + 1
+                dir = args[i].clone()
+            } else if cmd == "export-md" && output.is_empty() { output = args[i].clone() }
+            else if i == 1 && cmd == "serve" { port = std.num.parse_u64(args[i]) ?? 0 }
+            else { return 2u8 }
+            i = i + 1
+        }
+        if port < 1 || port > 65535 || dir.is_empty() { return 2u8 }
+        let path = std.path.join(dir, "pages.json")
+        if cmd == "export-md" {
+            let .Some(book) = crimson_note.store.load(path) else { std.sys.Stdio.eprintln("Cannot read ${path}"); return 1u8 }
+            let id = std.num.parse_u64(output) ?? 0
+            if id > 0 {
+                for p in book.pages {
+                    if p.id == id {
+                        std.sys.Stdio.write_out(crimson_note.graph.markdown(book, p)) catch { std.sys.IoError { .. } => return 1u8 }
+                        return 0u8
+                    }
+                }
+                std.sys.Stdio.eprintln("Page not found")
+                return 1u8
+            }
+            if output.is_empty() || output.starts_with("-") { std.sys.Stdio.eprintln("Use export-md ID or export-md NEW_DIRECTORY"); return 2u8 }
+            std.sys.Fs.create_dir_mode(output, 448) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Choose a new export directory"); return 1u8 } }
+            for p in book.pages {
+                let dest = std.path.join(output, "page-${p.id}.md")
+                std.sys.Fs.write_durable(dest, crimson_note.graph.markdown(book, p), .Stable) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot write ${dest}"); return 1u8 } }
+            }
+            return 0u8
+        }
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            let parent = std.path.parent(dir) ?? "."
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return 1u8 }
+            std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => { if !(std.sys.Fs.exists(dir) ?? false) { return 1u8 } } }
+        }
+        {
+            let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Cannot lock workspace: ${path}")
+                return 1u8
+            } }
+            defer std.sys.Fs.Lock.release(move held)
+            if !(std.sys.Fs.exists(path) ?? true) && !crimson_note.store.save(path, crimson_note.blueprint.seed()) { return 1u8 }
+            if crimson_note.store.load(path).is_none() {
+                std.sys.Stdio.eprintln("Unreadable workspace, left untouched: ${path}")
+                return 1u8
+            }
+        }
+        if cmd == "mcp" { return crimson_note.mcp.serve(path) }
+        return crimson_note.server.serve_http(port.to_u16(), path)
+    }
+    let out = match cmd {
+        "html" => crimson_note.ui.render_html()
+        "version" => "CrimsonNote 3.0.0"
+        _ => "CrimsonNote: mcp [--data-dir DIRECTORY] | serve [port] [--data-dir DIRECTORY] | export-md ID|NEW_DIRECTORY [--data-dir DIRECTORY] | html | version"
+    }
+    std.sys.Stdio.write_out("${out}\n") catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}

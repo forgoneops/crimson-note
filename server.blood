@@ -1,0 +1,262 @@
+namespace crimson_note.server
+
+priv fn response(status: str, mime: str, body: str) -> str {
+    let policy = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    "HTTP/1.1 ${status}\r\nContent-Type: ${mime}; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nContent-Security-Policy: ${policy}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn json(status: str, body: str) -> str { response(status, "application/json", body) }
+
+priv fn query(url: str) -> str { parameter(url, "q") }
+
+priv fn parameter(url: str, key: str) -> str {
+    let pair = url.split_once("?") catch { std.NotFound {} => return "" }
+    for kv in pair.after.split("&") {
+        if kv.starts_with("${key}=") {
+            let decoded = ""
+            std.url.decode_component(kv[(key.len() + 1)..kv.len()], mut decoded) catch { std.Malformed { .. } => return "" }
+            return decoded
+        }
+    }
+    ""
+}
+
+priv fn route(file: str, req: Header, body: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let method = req.method.clone()
+    let url = req.target.clone()
+    let expected = req.rev
+    let path = url.split("?")[0].clone()
+    if path.starts_with("/api/brain/") {
+        let name = match path {
+            "/api/brain/route" => "brain_route"
+            "/api/brain/prime" => "brain_prime"
+            "/api/brain/lint" => "brain_lint"
+            "/api/brain/today" => "brain_today"
+            _ => return json("404 Not Found", r#"{"error":"Unknown brain tool"}"#)
+        }
+        let args = if method == "GET" {
+            if name == "brain_route" {
+                let task = parameter(url, "task")
+                let term = if task.is_empty() { query(url) } else { task.clone() }
+                "{\"task\":${std.json.encode(term)},\"project\":${std.json.encode(parameter(url, "project"))}}"
+            } else { "{}" }
+        } else if method == "POST" && (name == "brain_today" || name == "brain_route") { body.clone() }
+        else { return json("405 Method Not Allowed", "{}") }
+        let reply = crimson_note.brain.run(file, name, args)
+        return json(reply.status, reply.body)
+    }
+    if method == "GET" {
+        if path == "/" || path == "/index.html" { return response("200 OK", "text/html", crimson_note.ui.render_html()) }
+        if path == "/app.js" { return response("200 OK", "text/javascript", crimson_note.ui.browser()) }
+        if path == "/api/health" { return json("200 OK", r#"{"ok":true,"app":"CrimsonNote"}"#) }
+        if path == "/api/graph" || path.starts_with("/api/pages/") {
+            let .Some(book) = crimson_note.store.load(file) else { return json("500 Internal Server Error", r#"{"error":"Cannot open workspace"}"#) }
+            if path == "/api/graph" { return json("200 OK", crimson_note.graph.query(book, 0)) }
+            let parts = path.split("/")
+            if parts.len() == 5 {
+                let id = std.num.parse_u64(parts[3]) ?? 0
+                for p in book.pages {
+                    if p.id != id { continue }
+                    if parts[4] == "backlinks" { return json("200 OK", crimson_note.graph.query(book, id)) }
+                    if parts[4] == "export.md" { return response("200 OK", "text/markdown", crimson_note.graph.markdown(book, p)) }
+                }
+            }
+            return json("404 Not Found", r#"{"error":"Unknown page or action"}"#)
+        }
+        if path == "/api/pages" || path == "/api/search" {
+            let .Some(book) = crimson_note.store.load(file) else { return json("500 Internal Server Error", r#"{"error":"Cannot open workspace"}"#) }
+            let term = if path == "/api/search" { query(url) } else { "" }
+            return json("200 OK", crimson_note.store.search(book, term))
+        }
+    }
+    if path == "/api/preview" && method == "POST" {
+        let source = std.json.decode<str>(body) catch { std.json.Bad { .. } => return json("400 Bad Request", "{}") }
+        return json("200 OK", crimson_note.blocks.render(source))
+    }
+    let create = method == "POST" && path == "/api/pages"
+    if create || ((method == "PUT" || method == "DELETE") && path.starts_with("/api/pages/")) {
+        let id = if create { 0u64 } else { std.num.parse_u64(path[11..path.len()]) ?? 0 }
+        if !create && id == 0 { return json("404 Not Found", r#"{"error":"Unknown page"}"#) }
+        let reply = crimson_note.store.change(file, method, id, body, expected)
+        return json(reply.status, reply.body)
+    }
+    json("404 Not Found", r#"{"error":"Route not found"}"#)
+}
+
+struct Header {
+    method: str
+    target: str
+    size: u64
+    rev: u64
+}
+
+priv fn header(raw: str, port: u16) -> Option<Header> {
+    let lines = raw.split("\r\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[1].starts_with("/") { return .None }
+    let local = "127.0.0.1:${port}"
+    let name = "localhost:${port}"
+    let host = ""
+    let origin = ""
+    let length = 0u64
+    let has_length = false
+    let rev = 0u64
+    let is_json = false
+    for i in 1..lines.len() {
+        let h = lines[i].split_once(":") catch { std.NotFound {} => return .None }
+        let key = std.text.ascii_lower_str(h.before.trim())
+        let value = h.after.trim()
+        if key == "host" {
+            if !host.is_empty() { return .None }
+            host = value.clone()
+        } else if key == "origin" { origin = value.clone() }
+        else if key == "if-match" {
+            rev = std.num.parse_u64(value.replace("\"", "")) ?? 0
+            if rev == 0 { return .None }
+        } else if key == "content-length" {
+            if has_length { return .None }
+            has_length = true
+            length = std.num.parse_u64(value) ?? 4194305
+        } else if key == "content-type" { is_json = std.text.ascii_lower_str(value.split(";")[0].trim()) == "application/json" }
+        else if key == "transfer-encoding" || (key == "sec-fetch-site" && value == "cross-site") { return .None }
+    }
+    if host != local && host != name { return .None }
+    if !origin.is_empty() && origin != "http://${host}" { return .None }
+    if (first[0] == "POST" || first[0] == "PUT") && !is_json { return .None }
+    .Some(Header { method: first[0].clone(), target: first[1].clone(), size: length, rev: rev })
+}
+
+// Find framing in bytes: the last packet may end inside a UTF-8 scalar.
+priv fn receive(fd: std.os.Fd, port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events = Vec.new<std.sys.PollEvent>()
+    let buf = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let offset = 0u64
+    let req = Header { method: "", target: "", size: 0, rev: 0 }
+    let bad = json("400 Bad Request", r#"{"error":"Invalid local request"}"#)
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 3000000000 { return bad }
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(3000000000 - elapsed))? == 0 { return bad }
+        if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { return bad }
+        if offset == 0 {
+            let i = 3u64
+            while i < buf.len() && i < 16384 {
+                if buf.byte(i) == 10 && buf.byte(i - 1) == 13 && buf.byte(i - 2) == 10 && buf.byte(i - 3) == 13 {
+                    let text = std.text.from_utf8_slice(buf.view_of()[0..(i - 3)]) ?? ""
+                    let .Some(parsed) = header(text, port) else { return bad }
+                    req = move parsed
+                    if req.size > 4194304 { return json("413 Payload Too Large", r#"{"error":"Request too large"}"#) }
+                    offset = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            if offset == 0 && buf.len() >= 16384 { return bad }
+        }
+        if offset > 0 && buf.len() >= offset + req.size {
+            let payload = std.text.from_utf8_slice(buf.view_of()[offset..(offset + req.size)]) catch { std.Malformed { .. } => return bad }
+            return route(path, req, payload)
+        }
+    }
+}
+
+// Limit the time a stalled tab can occupy the local writer.
+priv fn transmit(fd: std.os.Fd, reply: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events = Vec.new<std.sys.PollEvent>()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(reply)
+    let offset = 0u64
+    let start = std.sys.Clock.now()
+    while offset < bytes.len() {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 5000000000 { break }
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(5000000000 - elapsed))? == 0 { break }
+        let sent = std.sys.Net.send_from(fd, bytes, offset)?
+        if sent == 0 { break }
+        offset = offset + sent
+    }
+}
+
+pub fn serve_http(port: u16, path: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001u32), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot bind port ${port}"); return 1u8 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("CrimsonNote  http://127.0.0.1:${port}\n${path}\n") catch { std.sys.IoError { .. } => return 1u8 }
+    loop {
+        let client = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return 1u8 }
+        let reply = receive(client, port, path) ?? ""
+        transmit(client, reply) ?? ()
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+test "local origin and search decoding" {
+    assert header("GET / HTTP/1.1\r\nHost: localhost:8092", 8092).is_some()
+    assert header("GET / HTTP/1.1\r\nHost: localhost:8092\r\nOrigin: https://example.org", 8092).is_none()
+    assert query("/api/search?q=North+ridge%21") == "North ridge!"
+}
+
+test "API persists, rejects stale saves and reparents children" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-note")?
+        let path = std.path.join(tmp.path(), "pages.json")
+        assert crimson_note.store.save(path, crimson_note.blueprint.seed())
+        assert route(path, Header { method: "POST", target: "/api/pages", size: 0, rev: 0 }, r#"{"title":"Draft","parent":2}"#).contains("201 Created")
+        assert route(path, Header { method: "PUT", target: "/api/pages/7", size: 0, rev: 0 }, r#"{"content":"Polish: żółć","rev":1}"#).contains("200 OK")
+        assert route(path, Header { method: "PUT", target: "/api/pages/7", size: 0, rev: 0 }, r#"{"title":"Old","rev":1}"#).contains("409 Conflict")
+        assert route(path, Header { method: "PUT", target: "/api/pages/2", size: 0, rev: 0 }, r#"{"parent":7}"#).contains("422 Unprocessable")
+        assert route(path, Header { method: "GET", target: "/api/search?q=Polish", size: 0, rev: 0 }, "").contains("Draft")
+        assert route(path, Header { method: "DELETE", target: "/api/pages/2", size: 0, rev: 1 }, "").contains("200 OK")
+        let .Some(book) = crimson_note.store.load(path) else { assert false; return }
+        assert book.pages[5].parent == 0
+        assert book.pages[5].content == "Polish: żółć"
+        assert route(path, Header { method: "DELETE", target: "/api/pages/7", size: 0, rev: 0 }, "").contains("200 OK")
+        assert !route(path, Header { method: "GET", target: "/api/pages", size: 0, rev: 0 }, "").contains("Draft")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "graph API, backlink context, Markdown and missing pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-graph")?
+        let path = std.path.join(tmp.path(), "pages.json")
+        assert crimson_note.store.save(path, crimson_note.blueprint.seed())
+        let graph = route(path, Header { method: "GET", target: "/api/graph", size: 0, rev: 0 }, "")
+        assert graph.contains("200 OK") && graph.contains("\"nodes\"") && graph.contains("\"edges\"")
+        assert graph.contains("\"parent\"") && graph.contains("\"wikilink\"") && graph.contains("#fieldwork")
+        assert route(path, Header { method: "GET", target: "/api/pages/1/backlinks", size: 0, rev: 0 }, "").contains("opening spread")
+        assert route(path, Header { method: "GET", target: "/api/pages/1/export.md", size: 0, rev: 0 }, "").contains("[North ridge](page-3.md)")
+        assert route(path, Header { method: "GET", target: "/api/pages/70/export.md", size: 0, rev: 0 }, "").contains("404 Not Found")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "legacy page defaults, validated board updates and stale revisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-board")?
+        let path = std.path.join(tmp.path(), "pages.json")
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        std.sys.Fs.write_durable(path, r#"{"next":2,"pages":[{"id":1,"rev":1,"parent":0,"title":"Legacy","content":"original"}]}"#, .Stable)?
+        assert route(path, Header { method: "GET", target: "/api/pages", size: 0, rev: 0 }, "").contains("Backlog")
+        let req = Header { method: "PUT", target: "/api/pages/1", size: 0, rev: 0 }
+        assert route(path, req, r#"{"status":"In Progress","rev":1}"#).contains("200 OK")
+        assert route(path, req, r#"{"status":"Done","rev":1}"#).contains("409 Conflict")
+        assert route(path, req, r#"{"status":"Done","rev":2}"#).contains("200 OK")
+        assert route(path, req, r#"{"status":"Lost"}"#).contains("422 Unprocessable")
+        let .Some(book) = crimson_note.store.load(path) else { assert false; return }
+        assert book.pages[0].status == "Done" && book.pages[0].content == "original" && book.pages[0].rev == 3
+    }
+}

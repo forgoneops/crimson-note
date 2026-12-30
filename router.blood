@@ -1,0 +1,185 @@
+namespace crimson_note.router
+
+@derive(Copy)
+struct Candidate {
+    page: u64
+    id: u64
+    score: u64
+    best: u64
+    offset: u64
+}
+
+@derive(std.Json)
+struct Note {
+    id: u64
+    title: str
+    score: u64
+    snippet: str
+}
+
+@derive(std.Json)
+struct Route {
+    notes: Vec<Note>
+    tags: Vec<str>
+    skills: Vec<str>
+    next: str
+}
+
+// Keep intent words even if they have no posting. Repetition never buys rank.
+priv fn tokens(text: str) -> Set<str> {
+    let terms = Set.new<str>()
+    let i = 0u64
+    while i < text.len() && terms.len() < 64 {
+        if !crimson_note.graph.word(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && crimson_note.graph.word(text.byte(i)) { i += 1 }
+        let _ = terms.insert(std.text.lower(text[start..i]))
+    }
+    terms
+}
+
+priv fn score_terms(idx: crimson_note.index.Index, terms: Set<str>, mut scores: Map<u64, Candidate>, boost: bool) {
+    let restrict = boost && scores.len() > 0
+    for term in terms.items_view() {
+        let .Some(slot) = idx.terms.lookup(term) else { continue }
+        for post in idx.lists[slot] {
+            if restrict && !scores.contains(post.page) { continue }
+            let item = scores.get(post.page) ?? Candidate { page: post.page, id: idx.docs[post.page].id, score: 0, best: 0, offset: 0 }
+            let points = if boost { post.weight } else { post.weight * 2 }
+            item.score += points
+            if points > item.best {
+                item.best = points
+                item.offset = post.offset
+            }
+            scores.insert(post.page, item)
+        }
+    }
+}
+
+priv fn ranked(idx: crimson_note.index.Index, terms: Set<str>, project: Set<str>, limit: u64) -> Vec<Candidate> {
+    let scores = Map.new<u64, Candidate>()
+    score_terms(idx, terms, mut scores, false)
+    score_terms(idx, project, mut scores, true)
+    let hits = Vec.new<Candidate>()
+    for item in scores.values_view() { hits.push(item) }
+    hits.sort_by { a, b =>
+        if a.score == b.score { a.id.cmp(b.id) } else { b.score.cmp(a.score) }
+    }
+    hits.slice(0, std.num.min(limit, hits.len()))
+}
+
+priv fn notes(idx: crimson_note.index.Index, hits: Vec<Candidate>) -> Vec<Note> {
+    let out = Vec.new<Note>()
+    for hit in hits {
+        let start = if hit.offset > 56 { idx.docs[hit.page].content.floor_char_boundary(hit.offset - 56) } else { 0u64 }
+        let end = idx.docs[hit.page].content.floor_char_boundary(std.num.min(idx.docs[hit.page].content.len(), start + 180))
+        let snippet = idx.docs[hit.page].content[start..end].trim()
+        out.push(Note { id: hit.id, title: idx.docs[hit.page].title.clone(), score: hit.score, snippet: move snippet })
+    }
+    out
+}
+
+priv fn top_tags(idx: crimson_note.index.Index, hits: Vec<Candidate>, terms: Set<str>, project: Set<str>) -> Vec<str> {
+    let scores = Map.new<str, u64>()
+    let tags = Vec.new<str>()
+    for hit in hits {
+        for tag in idx.docs[hit.page].tags {
+            if tag.len() > 96 { continue }
+            let score = scores.get(tag) ?? 0
+            if score == 0 {
+                tags.push(tag.clone())
+                let parts = tokens(tag)
+                for part in parts.items_view() {
+                    if terms.contains(part) { score += 24 }
+                    if project.contains(part) { score += 12 }
+                }
+            }
+            scores.insert(tag.clone(), score + hit.score)
+        }
+    }
+    tags.sort_by { a, b =>
+        let left = scores.get(a) ?? 0
+        let right = scores.get(b) ?? 0
+        if left == right { a.cmp(b) } else { right.cmp(left) }
+    }
+    tags.slice(0, std.num.min(tags.len(), 5))
+}
+
+priv fn skills(terms: Set<str>) -> Vec<str> {
+    let brain = 0u64
+    let router = 0u64
+    for term in terms.items_view() {
+        match term {
+            "capture" | "save" | "record" | "append" | "daily" | "today" | "inbox" | "journal" | "remember" => { brain += 3 }
+            "link" | "review" | "organize" | "write" | "note" | "notes" | "tag" | "lint" | "orphan" | "broken" => { brain += 1 }
+            "find" | "route" | "search" | "lookup" | "recall" | "locate" | "prime" | "retrieve" => { router += 3 }
+            "project" | "context" | "plan" | "research" | "summary" | "brief" | "compare" | "sources" => { router += 1 }
+            _ => {}
+        }
+    }
+    let out = Vec.new<str>()
+    if brain > router {
+        out.push("crimson-second-brain")
+        if router > 0 { out.push("crimson-vault-router") }
+    } else {
+        out.push("crimson-vault-router")
+        if brain > 0 { out.push("crimson-second-brain") }
+    }
+    out
+}
+
+priv fn action(terms: Set<str>, hits: Vec<Candidate>) -> str {
+    if terms.contains("lint") || terms.contains("broken") || terms.contains("orphan") { return "Run brain_lint and verify the affected links." }
+    if terms.contains("today") || terms.contains("daily") { return "Read brain_today before adding a daily entry." }
+    if terms.contains("capture") || terms.contains("save") || terms.contains("remember") { return "Check for duplicates before using brain_capture." }
+    if hits.is_empty() { return "Try brain_search with a specific title or tag." }
+    "Open page ${hits[0].id} and verify the source before using it."
+}
+
+pub fn brain_route(idx: crimson_note.index.Index, task: str, project: str) -> str {
+    let terms = tokens(task)
+    let context = tokens(project)
+    let hits = ranked(idx, terms, context, 4)
+    std.json.encode(Route { notes: notes(idx, hits), tags: top_tags(idx, hits, terms, context), skills: skills(terms), next: action(terms, hits) })
+}
+
+pub fn search(idx: crimson_note.index.Index, query: str) -> str {
+    let hits = ranked(idx, tokens(query), Set.new<str>(), 12)
+    std.json.encode(notes(idx, hits))
+}
+
+test "ranked search weights all five fields, suppresses stopwords and caps routes" {
+    let book = crimson_note.store.Book { next: 6, pages: [
+        crimson_note.store.Page { id: 1, parent: 0, rev: 1, title: "Body", content: "the amber amber amber" },
+        crimson_note.store.Page { id: 2, parent: 0, rev: 1, title: "Link", content: "[[Amber]]" },
+        crimson_note.store.Page { id: 3, parent: 0, rev: 1, title: "Heading", content: "## Amber" },
+        crimson_note.store.Page { id: 4, parent: 0, rev: 1, title: "Tag", content: "#amber #other" },
+        crimson_note.store.Page { id: 5, parent: 0, rev: 1, title: "Amber", content: "" }
+    ] }
+    let idx = crimson_note.index.build(book)
+    assert search(idx, "the and of") == "[]"
+    let found = std.json.decode<Vec<Note>>(search(idx, "AMBER"))?
+    assert found.len() == 5
+    assert found[0].id == 5 && found[1].id == 4 && found[2].id == 3 && found[3].id == 2 && found[4].id == 1
+    let route = std.json.decode<Route>(brain_route(idx, "find amber notes", ""))?
+    assert route.notes.len() == 4 && route.tags[0] == "#amber"
+    assert route.skills.len() == 2 && route.skills[0] == "crimson-vault-router"
+}
+
+test "brain_route breaks ties by id, boosts projects and clips UTF-8 around a match" {
+    let text = ""
+    while text.len() < 200 { text.push("雪 ") }
+    text.push("signal #delta ")
+    while text.len() < 420 { text.push("雪 ") }
+    let book = crimson_note.store.Book { next: 3, pages: [
+        crimson_note.store.Page { id: 2, parent: 0, rev: 1, title: "Field", content: move text },
+        crimson_note.store.Page { id: 1, parent: 0, rev: 1, title: "Draft", content: "signal" }
+    ] }
+    let idx = crimson_note.index.build(book)
+    let plain = std.json.decode<Vec<Note>>(search(idx, "signal"))?
+    assert plain[0].id == 1
+    let route = std.json.decode<Route>(brain_route(idx, "capture signal", "delta"))?
+    assert route.notes[0].id == 2 && route.tags[0] == "#delta"
+    assert route.notes[0].snippet.len() <= 180 && route.notes[0].snippet.contains("signal")
+    assert route.skills[0] == "crimson-second-brain" && route.next.contains("brain_capture")
+}

@@ -1,0 +1,43 @@
+namespace crimson_note.blueprint
+
+pub fn seed() -> crimson_note.store.Book {
+    crimson_note.store.Book { next: 7, pages: [
+        crimson_note.store.Page { id: 1, parent: 0, rev: 1, status: "In Progress", title: "Field journal", content: r##"# After the rain
+Light reached [[North ridge]] just before six. We had nine minutes to photograph the valley before the fog lifted. #fieldwork
+
+> Take one wide frame before moving closer.
+
+## Next expedition
+- [x] Mark the water stop
+- [ ] Pack the second roll of film
+- [ ] Add the contact sheet to [[Print edition]]
+
+## Exposure log
+| Frame | Lens | Aperture |
+| --- | --- | --- |
+| 04 | 35 mm | f/8 |
+| 08 | 50 mm | f/4 |"## },
+        crimson_note.store.Page { id: 2, parent: 0, rev: 1, status: "In Progress", title: "Studio projects", content: "## On the wall\nSequence the negatives from [[Field journal]] for the winter show. #studio\n\n- [x] Print a contact sheet\n- [ ] Pick a paper stock" },
+        crimson_note.store.Page { id: 3, parent: 2, rev: 1, status: "Done", title: "North ridge", content: r##"## Route notes
+Take the cedar trail to the first fork and turn east. The last stretch is exposed. #fieldwork
+
+> See [[Field journal]] for the light readings.
+
+- [x] Check the wind before leaving"## },
+        crimson_note.store.Page { id: 4, parent: 1, rev: 1, title: "Winter survey", content: "## First snowfall\nReturn to [[North ridge]] in January. #fieldwork #winter\n\n- [ ] Reserve a cabin\n- [ ] Order film" },
+        crimson_note.store.Page { id: 5, parent: 2, rev: 1, title: "Print edition", content: "## First proof\nPair the opening spread with [[Field journal]]. #studio #winter\n\n> Leave the page opposite each photograph empty." },
+        crimson_note.store.Page { id: 6, parent: 0, rev: 1, status: "Done", title: "Writing guide", content: r##"## Start here
+Choose Edit or Split and type / on a new line to insert a block. Link another page with double brackets, like [[Studio projects]]. Add #studio to group related work.
+
+## Shortcuts
+- Ctrl or ⌘ + K to search
+- Ctrl or ⌘ + S to save
+- Ctrl or ⌘ + E to toggle editing
+- Ctrl or ⌘ + Enter to create a page
+
+## Code
+```
+let subject = "North ridge"
+```"## }
+    ] }
+}

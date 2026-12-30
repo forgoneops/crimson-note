@@ -1,0 +1,5 @@
+Package {
+    name: "crimson_note"
+    version: "3.0.0"
+    entry: "crimson_note.main"
+}

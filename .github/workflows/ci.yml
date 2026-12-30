@@ -1,0 +1,21 @@
+name: Blood 0.0.28
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check, lint, test and build
+        env:
+          BLOOD_CC: clang-18
+        run: sh install.sh --ci

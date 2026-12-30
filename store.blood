@@ -1,0 +1,173 @@
+namespace crimson_note.store
+
+@derive(std.Json)
+pub struct Page {
+    pub id: u64
+    pub parent: u64
+    pub rev: u64
+    pub title: str
+    pub content: str
+    pub status: str = "Backlog"
+}
+
+@derive(std.Json)
+pub struct Book {
+    pub next: u64
+    pub pages: Vec<Page>
+}
+
+@derive(std.Json)
+struct Edit {
+    title: Option<str> = .None
+    content: Option<str> = .None
+    parent: Option<u64> = .None
+    rev: Option<u64> = .None
+    status: Option<str> = .None
+}
+
+pub struct Reply {
+    pub status: str
+    pub body: str
+}
+
+pub fn error(status: str, reason: str) -> Reply {
+    Reply { status: status.clone(), body: "{\"error\":${std.json.encode(reason)}}" }
+}
+
+priv fn index(book: Book, id: u64) -> u64 {
+    for i in 0..book.pages.len() {
+        if book.pages[i].id == id { return i }
+    }
+    book.pages.len()
+}
+
+priv fn valid_page(p: Page) -> bool {
+    (p.status == "Backlog" || p.status == "In Progress" || p.status == "Done") &&
+    p.id > 0 && p.rev > 0 && !p.title.trim().is_empty() && p.title.len() <= 512 &&
+        !p.title.contains("\n") && !p.title.contains("\r") && p.content.len() <= 524288
+}
+
+// Follow parent links without recursion. Each path must reach the root.
+priv fn valid(book: Book) -> bool {
+    if book.next == 0 || book.next > 9007199254740991 { return false }
+    let links = Map.new<u64, u64>()
+    for page in book.pages {
+        if !valid_page(page) || page.id >= book.next || links.contains(page.id) || page.rev >= 9007199254740991 { return false }
+        links.insert(page.id, page.parent)
+    }
+    let rooted = Set.new<u64>()
+    let _ = rooted.insert(0)
+    for page in book.pages {
+        let chain = Vec.new<u64>()
+        let id = page.id
+        while !rooted.contains(id) {
+            if chain.len() >= book.pages.len() { return false }
+            chain.push(id)
+            id = links.get(id) catch { std.NotFound {} => return false }
+        }
+        for ancestor in chain { let _ = rooted.insert(ancestor) }
+    }
+    true
+}
+
+pub fn load(path: str) -> Option<Book> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let book = std.json.decode<Book>(text) catch { std.json.Bad { .. } => return .None }
+    if !valid(book) { return .None }
+    .Some(move book)
+}
+
+pub fn save(path: str, book: Book) -> bool needs { std.sys.Fs } {
+    let text = std.json.encode(book)
+    std.sys.Fs.write_durable(path, text, .Stable) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn search(book: Book, term: str) -> str {
+    let q = std.text.lower(term.trim())
+    if q.is_empty() { return std.json.encode(book.pages) }
+    let hits = Vec.new<str>()
+    for p in book.pages {
+        if std.text.lower(p.title).contains(q) || std.text.lower(p.content).contains(q) {
+            hits.push(std.json.encode(p))
+        }
+    }
+    "[${std.text.join(hits, ",")}]"
+}
+
+// Each request edits a private snapshot. Only a validated snapshot reaches disk.
+pub fn change(path: str, method: str, id: u64, payload: str, expected: u64) -> Reply needs { std.sys.Fs } {
+    let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => return error("503 Service Unavailable", "Cannot lock workspace") }
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(book) = load(path) else { return error("500 Internal Server Error", "Cannot read workspace") }
+    return apply(path, move book, method, id, payload, expected)
+}
+
+// The read, append and durable replacement must share a single lock across clients.
+pub fn journal(path: str, title: str, append: str) -> Reply needs { std.sys.Fs } {
+    let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => return error("503 Service Unavailable", "Cannot lock workspace") }
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(book) = load(path) else { return error("500 Internal Server Error", "Cannot read workspace") }
+    let page = Page { id: 0, parent: 0, rev: 0, title: title.clone(), content: "" }
+    for p in book.pages {
+        if std.text.lower(p.title.trim()) != std.text.lower(title) { continue }
+        if page.id != 0 { return error("409 Conflict", "Resolve duplicate journal titles before continuing") }
+        page = p.clone()
+    }
+    if append.is_empty() { return Reply { status: "200 OK", body: std.json.encode(page) } }
+    if !page.content.is_empty() && !page.content.ends_with("\n") { page.content.push("\n") }
+    page.content.push(append)
+    let method = if page.id == 0 { "POST" } else { "PUT" }
+    let payload = "{\"title\":${std.json.encode(page.title)},\"content\":${std.json.encode(page.content)}}"
+    apply(path, move book, method, page.id, payload, page.rev)
+}
+
+priv fn apply(path: str, move book: Book, method: str, id: u64, payload: str, expected: u64) -> Reply needs { std.sys.Fs } {
+    let n = book.pages.len()
+    let pos = index(book, id)
+    let create = method == "POST"
+    if !create && pos == n { return error("404 Not Found", "Page not found") }
+    let conflict = "Page changed elsewhere. Copy your edits before reloading."
+    let result = if method == "DELETE" {
+        if expected != 0 && expected != book.pages[pos].rev { return error("409 Conflict", conflict) }
+        let parent = book.pages[pos].parent
+        for i in 0..n {
+            if book.pages[i].parent == id {
+                book.pages[i].parent = parent
+                book.pages[i].rev = book.pages[i].rev + 1
+            }
+        }
+        for i in (pos + 1)..n { book.pages.swap(i - 1, i) }
+        let _ = book.pages.pop() ?? return error("500 Internal Server Error", "Delete failed")
+        "{\"deleted\":${id}}"
+    } else {
+        let edit = std.json.decode<Edit>(payload) catch { std.json.Bad { .. } => return error("400 Bad Request", "Invalid page JSON") }
+        if create {
+            book.pages.push(Page { id: book.next, parent: 0, rev: 1, title: "Untitled", content: "" })
+            book.next = book.next + 1
+        } else {
+            if expected != 0 && expected != book.pages[pos].rev { return error("409 Conflict", conflict) }
+            if edit.rev is .Some(revision) {
+                if revision != book.pages[pos].rev { return error("409 Conflict", conflict) }
+            }
+            book.pages[pos].rev = book.pages[pos].rev + 1
+        }
+        if edit.status is .Some(status) { book.pages[pos].status = status.clone() }
+        if edit.title is .Some(title) { book.pages[pos].title = title.trim() }
+        if edit.content is .Some(content) { book.pages[pos].content = content.clone() }
+        if edit.parent is .Some(parent) { book.pages[pos].parent = parent }
+        std.json.encode(book.pages[pos])
+    }
+    if !valid(book) { return error("422 Unprocessable Entity", "Check status, title, size and parent. A page cannot contain itself.") }
+    if !save(path, book) { return error("500 Internal Server Error", "Could not save. Check disk and permissions.") }
+    Reply { status: if create { "201 Created" } else { "200 OK" }, body: move result }
+}
+
+test "seed tree and case-insensitive body search" {
+    let book = crimson_note.blueprint.seed()
+    assert valid(book)
+    assert search(book, "CEDAR").contains("North ridge")
+    assert search(book, "missing word") == "[]"
+    book.pages[1].parent = 3
+    assert !valid(book)
+}

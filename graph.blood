@@ -1,0 +1,177 @@
+namespace crimson_note.graph
+
+pub struct Mark {
+    pub name: str
+    pub tag: bool
+    pub start: u64
+    pub end: u64
+}
+
+// Offsets are bytes. Only slice at ASCII delimiters or complete UTF-8 boundaries.
+pub fn word(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+pub fn scan(line: str) -> Vec<Mark> {
+    let marks = Vec.new<Mark>()
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if c == 92 && i + 1 < n { i += 2; continue }
+        if c == 96 {
+            let stop = line.find_from("`", i + 1) ?? n
+            if stop < n { i = stop + 1; continue }
+        }
+        if c == 91 && i + 1 < n && line.byte(i + 1) == 91 {
+            let j = i + 2
+            while j < n && line.byte(j) != 93 && line.byte(j) != 91 { j += 1 }
+            if j + 1 < n && line.byte(j) == 93 && line.byte(j + 1) == 93 {
+                let title = line[(i + 2)..j].trim()
+                if !title.is_empty() { marks.push(Mark { name: move title, tag: false, start: i, end: j + 2 }) }
+                i = j + 2
+                continue
+            }
+        }
+        if c == 35 && i + 1 < n && word(line.byte(i + 1)) && (i == 0 || (!word(line.byte(i - 1)) && line.byte(i - 1) != 35)) {
+            let j = i + 1
+            while j < n && (word(line.byte(j)) || line.byte(j) == 45) { j += 1 }
+            marks.push(Mark { name: std.text.lower(line[i..j]), tag: true, start: i, end: j })
+            i = j
+            continue
+        }
+        i += 1
+    }
+    marks
+}
+
+pub fn titles(book: crimson_note.store.Book) -> Map<str, u64> {
+    let ids = Map.new<str, u64>()
+    for p in book.pages {
+        let key = std.text.lower(p.title.trim())
+        if !ids.contains(key) { ids.insert(move key, p.id) }
+    }
+    ids
+}
+
+@derive(std.Json)
+struct Node {
+    id: str
+    kind: str
+    label: str
+}
+
+@derive(std.Json)
+struct Edge {
+    source: str
+    target: str
+    kind: str
+}
+
+@derive(std.Json)
+struct Network {
+    nodes: Vec<Node>
+    edges: Vec<Edge>
+}
+
+@derive(std.Json)
+struct Backlink {
+    id: u64
+    title: str
+    snippet: str
+    line: u64
+}
+
+// One pass per snapshot. Return the first mention from each incoming page.
+pub fn query(book: crimson_note.store.Book, incoming: u64) -> str {
+    let ids = titles(book)
+    let tags = Set.new<str>()
+    let graph = Network { nodes: [], edges: [] }
+    let refs = Vec.new<Backlink>()
+    for p in book.pages {
+        if incoming == 0 {
+            graph.nodes.push(Node { id: "${p.id}", kind: "page", label: p.title.clone() })
+            if p.parent != 0 { graph.edges.push(Edge { source: "${p.parent}", target: "${p.id}", kind: "parent" }) }
+        } else if p.id == incoming { continue }
+        let seen = Set.new<str>()
+        let fenced = false
+        let lines = p.content.split("\n")
+        for k in 0..lines.len() {
+            let line = lines[k].clone()
+            if line.trim().starts_with("```") { fenced = !fenced; continue }
+            if fenced { continue }
+            for m in scan(line) {
+                if m.tag {
+                    if incoming != 0 || !seen.insert(m.name.clone()) { continue }
+                    if tags.insert(m.name.clone()) { graph.nodes.push(Node { id: m.name.clone(), label: m.name.clone(), kind: "tag" }) }
+                    graph.edges.push(Edge { source: "${p.id}", target: m.name.clone(), kind: "tag" })
+                } else {
+                    let target = ids.get(std.text.lower(m.name)) ?? 0
+                    if target == 0 || !seen.insert("${target}") { continue }
+                    if incoming == 0 {
+                        graph.edges.push(Edge { source: "${p.id}", target: "${target}", kind: "wikilink" })
+                    } else if incoming == target {
+                        let a = if m.start > 60 { line.floor_char_boundary(m.start - 60) } else { 0u64 }
+                        let b = line.floor_char_boundary(std.num.min(line.len(), m.end + 80))
+                        refs.push(Backlink { id: p.id, title: p.title.clone(), snippet: line[a..b].trim(), line: k })
+                    }
+                }
+            }
+        }
+    }
+    if incoming == 0 { return std.json.encode(graph) }
+    std.json.encode(refs)
+}
+
+// Stable numeric filenames cannot escape the export directory or collide on titles.
+pub fn markdown(book: crimson_note.store.Book, p: crimson_note.store.Page) -> str {
+    let ids = titles(book)
+    let out = std.bytes.Bytes.new()
+    out.push_str("---\ntitle: ${std.json.encode(p.title)}\nid: ${p.id}\nparent: ${p.parent}\nstatus: ${p.status}\nrevision: ${p.rev}\n---\n\n# ${p.title}\n\n")
+    let fenced = false
+    let lines = p.content.split("\n")
+    for k in 0..lines.len() {
+        if k > 0 { out.push_str("\n") }
+        let line = lines[k].clone()
+        if line.trim().starts_with("```") { fenced = !fenced; out.push_str(line); continue }
+        let offset = 0u64
+        if !fenced {
+            for m in scan(line) {
+                if m.tag { continue }
+                let id = ids.get(std.text.lower(m.name)) ?? 0
+                if id == 0 { continue }
+                out.push_str(line[offset..m.start])
+                out.push_str("[${m.name}](page-${id}.md)")
+                offset = m.end
+            }
+        }
+        out.push_str(line[offset..line.len()])
+    }
+    out.to_str() ?? ""
+}
+
+test "wikilinks, Unicode tags and inline literals" {
+    let hits = scan("## Note [[ North ridge ]] #Field-work #Żółć `#skip` x#no [[ ]]")
+    assert hits.len() == 3
+    assert hits[0].name == "North ridge"
+    assert hits[1].name == "#field-work"
+    assert hits[2].name == "#żółć"
+}
+
+test "backlinks resolve folded titles once per source and ignore fenced code" {
+    let book = crimson_note.blueprint.seed()
+    book.pages[0].content = "```\n[[Winter survey]] #hidden\n```\nGo to [[winter SURVEY]]\n[[Winter survey]]"
+    let data = std.json.decode<Vec<Backlink>>(query(book, 4))?
+    assert data.len() == 1
+    assert data[0].snippet == "Go to [[winter SURVEY]]"
+    assert data[0].line == 3
+    assert !query(book, 0).contains("#hidden")
+}
+
+test "portable Markdown keeps metadata, Unicode, code and unresolved titles" {
+    let book = crimson_note.blueprint.seed()
+    book.pages[0].content = "雪 [[North ridge]] #trail\n`[[North ridge]]` [[Missing]]"
+    let text = markdown(book, book.pages[0])
+    assert text.contains("status: In Progress")
+    assert text.ends_with("雪 [North ridge](page-3.md) #trail\n`[[North ridge]]` [[Missing]]")
+}
