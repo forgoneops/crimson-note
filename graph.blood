@@ -45,13 +45,70 @@ pub fn scan(line: str) -> Vec<Mark> {
     marks
 }
 
-pub fn titles(book: crimson_note.store.Book) -> Map<str, u64> {
-    let ids = Map.new<str, u64>()
+pub fn titles(book: crimson_note.store.Book) -> Map<str, Vec<u64>> {
+    let ids = Map.new<str, Vec<u64>>()
     for p in book.pages {
         let key = std.text.lower(p.title.trim())
-        if !ids.contains(key) { ids.insert(move key, p.id) }
+        let group = ids.remove(key) ?? Vec.new<u64>()
+        group.push(p.id)
+        ids.insert(move key, move group)
     }
     ids
+}
+
+@derive(std.Json)
+pub struct Mention {
+    pub id: u64
+    pub rev: u64
+    pub title: str
+    pub target: str
+    pub kind: str
+    pub candidates: Vec<u64>
+    pub pin: u64
+    pub line: u64
+    pub offset: u64
+    pub end: u64
+    pub snippet: str
+}
+
+// Human line numbers are one-based; byte ranges are absolute, half-open UTF-8.
+// A confirmed choice pins a single ID, never a position in the file.
+pub fn resolve(ids: Map<str, Vec<u64>>, p: crimson_note.store.Page, line: str, number: u64, base: u64, m: Mark) -> Mention {
+    let key = std.text.lower(m.name)
+    let parts = key.split(" @id:")
+    let last = parts.len() - 1
+    let pin = if last > 0 { std.num.parse_u64(parts[last]) ?? 0 } else { 0u64 }
+    let name = if pin != 0 { std.text.join(parts.slice(0, last), " @id:") } else { key.clone() }
+    let candidates = ids.get(name) ?? Vec.new<u64>()
+    if pin != 0 {
+        let matches = candidates.contains(pin)
+        candidates.clear()
+        if matches { candidates.push(pin) }
+    }
+    candidates.sort()
+    let kind = match candidates.len() { 0 => "missing", 1 => "unique", _ => "ambiguous" }
+    let a = if m.start > 60 { line.floor_char_boundary(m.start - 60) } else { 0u64 }
+    let b = line.floor_char_boundary(std.num.min(line.len(), m.end + 80))
+    Mention { id: p.id, rev: p.rev, title: p.title.clone(), target: m.name.clone(), kind: move kind,
+        pin: pin, candidates: move candidates, line: number, offset: base + m.start, end: base + m.end, snippet: line[a..b].trim() }
+}
+
+pub fn marks(line: str, mut fenced: bool) -> Vec<Mark> {
+    if line.trim().starts_with("```") { fenced = !fenced; return [] }
+    if fenced { return [] }
+    scan(line)
+}
+
+pub fn tags(content: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let seen = Set.new<str>()
+    let fenced = false
+    for line in content.split("\n") {
+        for mark in marks(line, mut fenced) {
+            if mark.tag && seen.insert(mark.name.clone()) { result.push(mark.name.clone()) }
+        }
+    }
+    result
 }
 
 @derive(std.Json)
@@ -72,6 +129,7 @@ struct Edge {
 struct Network {
     nodes: Vec<Node>
     edges: Vec<Edge>
+    mentions: Vec<Mention> = []
 }
 
 @derive(std.Json)
@@ -80,6 +138,8 @@ struct Backlink {
     title: str
     snippet: str
     line: u64
+    rev: u64
+    offset: u64
 }
 
 // One pass per snapshot. Return the first mention from each incoming page.
@@ -95,26 +155,30 @@ pub fn query(book: crimson_note.store.Book, incoming: u64) -> str {
         } else if p.id == incoming { continue }
         let seen = Set.new<str>()
         let fenced = false
+        let offset = 0u64
         let lines = p.content.split("\n")
         for k in 0..lines.len() {
             let line = lines[k].clone()
-            if line.trim().starts_with("```") { fenced = !fenced; continue }
-            if fenced { continue }
-            for m in scan(line) {
+            let base = offset
+            offset += line.len() + 1
+            for m in marks(line, mut fenced) {
                 if m.tag {
                     if incoming != 0 || !seen.insert(m.name.clone()) { continue }
                     if tags.insert(m.name.clone()) { graph.nodes.push(Node { id: m.name.clone(), label: m.name.clone(), kind: "tag" }) }
                     graph.edges.push(Edge { source: "${p.id}", target: m.name.clone(), kind: "tag" })
                 } else {
-                    let target = ids.get(std.text.lower(m.name)) ?? 0
-                    if target == 0 || !seen.insert("${target}") { continue }
-                    if incoming == 0 {
-                        graph.edges.push(Edge { source: "${p.id}", target: "${target}", kind: "wikilink" })
-                    } else if incoming == target {
-                        let a = if m.start > 60 { line.floor_char_boundary(m.start - 60) } else { 0u64 }
-                        let b = line.floor_char_boundary(std.num.min(line.len(), m.end + 80))
-                        refs.push(Backlink { id: p.id, title: p.title.clone(), snippet: line[a..b].trim(), line: k })
+                    let link = resolve(ids, p, line, k + 1, base, m)
+                    if link.kind == "unique" {
+                        let target = link.candidates[0]
+                        if seen.insert("${target}") {
+                            if incoming == 0 {
+                                graph.edges.push(Edge { source: "${p.id}", target: "${target}", kind: "wikilink" })
+                            } else if incoming == target {
+                                refs.push(Backlink { id: p.id, title: p.title.clone(), snippet: link.snippet.clone(), line: k, rev: p.rev, offset: link.offset })
+                            }
+                        }
                     }
+                    if incoming == 0 { graph.mentions.push(move link) }
                 }
             }
         }
@@ -129,24 +193,22 @@ pub fn markdown(book: crimson_note.store.Book, p: crimson_note.store.Page) -> st
     let out = std.bytes.Bytes.new()
     out.push_str("---\ntitle: ${std.json.encode(p.title)}\nid: ${p.id}\nparent: ${p.parent}\nstatus: ${p.status}\nrevision: ${p.rev}\n---\n\n# ${p.title}\n\n")
     let fenced = false
+    let base = 0u64
+    let offset = 0u64
     let lines = p.content.split("\n")
     for k in 0..lines.len() {
-        if k > 0 { out.push_str("\n") }
         let line = lines[k].clone()
-        if line.trim().starts_with("```") { fenced = !fenced; out.push_str(line); continue }
-        let offset = 0u64
-        if !fenced {
-            for m in scan(line) {
-                if m.tag { continue }
-                let id = ids.get(std.text.lower(m.name)) ?? 0
-                if id == 0 { continue }
-                out.push_str(line[offset..m.start])
-                out.push_str("[${m.name}](page-${id}.md)")
-                offset = m.end
-            }
+        for m in marks(line, mut fenced) {
+            if m.tag { continue }
+            let link = resolve(ids, p, line, k + 1, base, m)
+            if link.kind != "unique" { continue }
+            out.push_str(p.content[offset..link.offset])
+            out.push_str("[${m.name}](page-${link.candidates[0]}.md)")
+            offset = link.end
         }
-        out.push_str(line[offset..line.len()])
+        base += line.len() + 1
     }
+    out.push_str(p.content[offset..p.content.len()])
     out.to_str() ?? ""
 }
 

@@ -45,24 +45,16 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
             std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return 1u8 }
             std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => { if !(std.sys.Fs.exists(dir) ?? false) { return 1u8 } } }
         }
-        {
-            let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("Cannot lock workspace: ${path}")
-                return 1u8
-            } }
-            defer std.sys.Fs.Lock.release(move held)
-            if !(std.sys.Fs.exists(path) ?? true) && !crimson_note.store.save(path, crimson_note.blueprint.seed()) { return 1u8 }
-            if crimson_note.store.load(path).is_none() {
-                std.sys.Stdio.eprintln("Unreadable workspace, left untouched: ${path}")
-                return 1u8
-            }
+        if !crimson_note.store.initialize(path) {
+            std.sys.Stdio.eprintln("Cannot open workspace or synchronize its Markdown vault: ${path}")
+            return 1u8
         }
         if cmd == "mcp" { return crimson_note.mcp.serve(path) }
         return crimson_note.server.serve_http(port.to_u16(), path)
     }
     let out = match cmd {
         "html" => crimson_note.ui.render_html()
-        "version" => "CrimsonNote 3.0.0"
+        "version" => "CrimsonNote 3.1.0"
         _ => "CrimsonNote: mcp [--data-dir DIRECTORY] | serve [port] [--data-dir DIRECTORY] | export-md ID|NEW_DIRECTORY [--data-dir DIRECTORY] | html | version"
     }
     std.sys.Stdio.write_out("${out}\n") catch { std.sys.IoError { .. } => return 1u8 }

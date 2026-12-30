@@ -7,13 +7,19 @@ struct Candidate {
     score: u64
     best: u64
     offset: u64
+    primary: u64
+    matched: u64
 }
 
 @derive(std.Json)
 struct Note {
     id: u64
+    rev: u64
     title: str
     score: u64
+    matched_terms: Vec<str>
+    field: str
+    line: u64
     snippet: str
 }
 
@@ -38,28 +44,33 @@ priv fn tokens(text: str) -> Set<str> {
     terms
 }
 
-priv fn score_terms(idx: crimson_note.index.Index, terms: Set<str>, mut scores: Map<u64, Candidate>, boost: bool) {
-    let restrict = boost && scores.len() > 0
-    for term in terms.items_view() {
-        let .Some(slot) = idx.terms.lookup(term) else { continue }
+// Only an omitted/empty project is unscoped. Never split a hyphenated tag.
+priv fn project_tag(project: str) -> str {
+    if project.is_empty() { return "" }
+    let tag = std.text.lower(project.trim())
+    if tag.starts_with("#") { return tag }
+    "#${tag}"
+}
+
+priv fn ranked(idx: crimson_note.index.Index, terms: [str], project: str, limit: u64) -> Vec<Candidate> {
+    let scores = Map.new<u64, Candidate>()
+    for i in 0..terms.len() {
+        let .Some(slot) = idx.terms.lookup(terms[i]) else { continue }
         for post in idx.lists[slot] {
-            if restrict && !scores.contains(post.page) { continue }
-            let item = scores.get(post.page) ?? Candidate { page: post.page, id: idx.docs[post.page].id, score: 0, best: 0, offset: 0 }
-            let points = if boost { post.weight } else { post.weight * 2 }
-            item.score += points
-            if points > item.best {
-                item.best = points
+            if !project.is_empty() && !idx.docs[post.page].tags.contains(project) { continue }
+            let item = scores.get(post.page) ?? Candidate { page: post.page, id: idx.docs[post.page].id,
+                score: 0, best: 0, offset: 0, primary: 0, matched: 0 }
+            // tokens caps input at 64 distinct terms; allocate strings only for finalists.
+            item.matched |= 1u64 << i
+            item.score += post.weight * 2
+            if post.weight > item.best || (post.weight == item.best && post.offset < item.offset) {
+                item.best = post.weight
                 item.offset = post.offset
+                item.primary = i
             }
             scores.insert(post.page, item)
         }
     }
-}
-
-priv fn ranked(idx: crimson_note.index.Index, terms: Set<str>, project: Set<str>, limit: u64) -> Vec<Candidate> {
-    let scores = Map.new<u64, Candidate>()
-    score_terms(idx, terms, mut scores, false)
-    score_terms(idx, project, mut scores, true)
     let hits = Vec.new<Candidate>()
     for item in scores.values_view() { hits.push(item) }
     hits.sort_by { a, b =>
@@ -68,18 +79,43 @@ priv fn ranked(idx: crimson_note.index.Index, terms: Set<str>, project: Set<str>
     hits.slice(0, std.num.min(limit, hits.len()))
 }
 
-priv fn notes(idx: crimson_note.index.Index, hits: Vec<Candidate>) -> Vec<Note> {
+priv fn source_field(weight: u64) -> str {
+    match weight {
+        12 => "title"
+        9 => "tag"
+        6 => "heading"
+        4 => "link"
+        _ => "body"
+    }
+}
+
+priv fn notes(idx: crimson_note.index.Index, hits: Vec<Candidate>, terms: [str]) -> Vec<Note> {
     let out = Vec.new<Note>()
     for hit in hits {
+        // The first term is the match cited by field, line and excerpt.
+        let matched = Vec.new<str>()
+        matched.push(terms[hit.primary].clone())
+        for i in 0..terms.len() {
+            if i != hit.primary && (hit.matched & (1u64 << i)) != 0 { matched.push(terms[i].clone()) }
+        }
+        let field = source_field(hit.best)
+        let line = 0u64
+        if field != "title" {
+            line = 1
+            for i in 0..hit.offset {
+                if idx.docs[hit.page].content.byte(i) == '\n' { line += 1 }
+            }
+        }
         let start = if hit.offset > 56 { idx.docs[hit.page].content.floor_char_boundary(hit.offset - 56) } else { 0u64 }
         let end = idx.docs[hit.page].content.floor_char_boundary(std.num.min(idx.docs[hit.page].content.len(), start + 180))
         let snippet = idx.docs[hit.page].content[start..end].trim()
-        out.push(Note { id: hit.id, title: idx.docs[hit.page].title.clone(), score: hit.score, snippet: move snippet })
+        out.push(Note { id: hit.id, rev: idx.docs[hit.page].rev, title: idx.docs[hit.page].title.clone(), score: hit.score,
+            matched_terms: move matched, field: move field, line: line, snippet: move snippet })
     }
     out
 }
 
-priv fn top_tags(idx: crimson_note.index.Index, hits: Vec<Candidate>, terms: Set<str>, project: Set<str>) -> Vec<str> {
+priv fn top_tags(idx: crimson_note.index.Index, hits: Vec<Candidate>, terms: Set<str>) -> Vec<str> {
     let scores = Map.new<str, u64>()
     let tags = Vec.new<str>()
     for hit in hits {
@@ -91,7 +127,6 @@ priv fn top_tags(idx: crimson_note.index.Index, hits: Vec<Candidate>, terms: Set
                 let parts = tokens(tag)
                 for part in parts.items_view() {
                     if terms.contains(part) { score += 24 }
-                    if project.contains(part) { score += 12 }
                 }
             }
             scores.insert(tag.clone(), score + hit.score)
@@ -138,14 +173,18 @@ priv fn action(terms: Set<str>, hits: Vec<Candidate>) -> str {
 
 pub fn brain_route(idx: crimson_note.index.Index, task: str, project: str) -> str {
     let terms = tokens(task)
-    let context = tokens(project)
-    let hits = ranked(idx, terms, context, 4)
-    std.json.encode(Route { notes: notes(idx, hits), tags: top_tags(idx, hits, terms, context), skills: skills(terms), next: action(terms, hits) })
+    let tag = project_tag(project)
+    let hits = ranked(idx, terms.items_view(), tag, 4)
+    let next = if hits.is_empty() && !tag.is_empty() {
+        "No task match in this project. Check the exact tag and retry brain_route."
+    } else { action(terms, hits) }
+    std.json.encode(Route { notes: notes(idx, hits, terms.items_view()), tags: top_tags(idx, hits, terms), skills: skills(terms), next: move next })
 }
 
 pub fn search(idx: crimson_note.index.Index, query: str) -> str {
-    let hits = ranked(idx, tokens(query), Set.new<str>(), 12)
-    std.json.encode(notes(idx, hits))
+    let terms = tokens(query)
+    let hits = ranked(idx, terms.items_view(), "", 12)
+    std.json.encode(notes(idx, hits, terms.items_view()))
 }
 
 test "ranked search weights all five fields, suppresses stopwords and caps routes" {
@@ -161,12 +200,17 @@ test "ranked search weights all five fields, suppresses stopwords and caps route
     let found = std.json.decode<Vec<Note>>(search(idx, "AMBER"))?
     assert found.len() == 5
     assert found[0].id == 5 && found[1].id == 4 && found[2].id == 3 && found[3].id == 2 && found[4].id == 1
+    assert found[0].field == "title" && found[0].line == 0
+    assert found[1].field == "tag" && found[1].line == 1
+    assert found[2].field == "heading" && found[2].line == 1
+    assert found[3].field == "link" && found[3].line == 1
+    assert found[4].field == "body" && found[4].line == 1
     let route = std.json.decode<Route>(brain_route(idx, "find amber notes", ""))?
     assert route.notes.len() == 4 && route.tags[0] == "#amber"
     assert route.skills.len() == 2 && route.skills[0] == "crimson-vault-router"
 }
 
-test "brain_route breaks ties by id, boosts projects and clips UTF-8 around a match" {
+test "brain_route breaks ties by id, filters projects and clips UTF-8 around a match" {
     let text = ""
     while text.len() < 200 { text.push("雪 ") }
     text.push("signal #delta ")
@@ -182,4 +226,85 @@ test "brain_route breaks ties by id, boosts projects and clips UTF-8 around a ma
     assert route.notes[0].id == 2 && route.tags[0] == "#delta"
     assert route.notes[0].snippet.len() <= 180 && route.notes[0].snippet.contains("signal")
     assert route.skills[0] == "crimson-second-brain" && route.next.contains("brain_capture")
+}
+
+test "brain_route requires the whole project tag before scoring and never falls back" {
+    let book = crimson_note.store.Book { next: 4, pages: [
+        crimson_note.store.Page { id: 1, parent: 0, rev: 1, title: "Decision", content: "#demo-next #signal #beacon #private" },
+        crimson_note.store.Page { id: 2, parent: 0, rev: 7, title: "Decision", content: "#Demo 雪\nbeacon\n## Signal" },
+        crimson_note.store.Page { id: 3, parent: 0, rev: 1, title: "Signal beacon", content: "demo `#demo`" }
+    ] }
+    let idx = crimson_note.index.build(book)
+    let task = "beacon SIGNAL signal absent"
+    let raw = brain_route(idx, task, "demo")
+    assert raw == brain_route(idx, task, " #DeMo ")
+    let route = std.json.decode<Route>(raw)?
+    assert route.notes.len() == 1 && route.notes[0].id == 2 && route.notes[0].rev == 7
+    assert route.tags.len() == 1 && route.tags[0] == "#demo"
+    assert route.notes[0].field == "heading" && route.notes[0].line == 3 && route.notes[0].snippet.contains("## Signal")
+    assert route.notes[0].matched_terms.len() == 2
+    assert route.notes[0].matched_terms[0] == "signal" && route.notes[0].matched_terms[1] == "beacon"
+    let duplicate = std.json.decode<Route>(brain_route(idx, "decision", "demo"))?
+    assert duplicate.notes.len() == 1 && duplicate.notes[0].id == 2
+    let other = std.json.decode<Route>(brain_route(idx, "decision", "DEMO-NEXT"))?
+    assert other.notes.len() == 1 && other.notes[0].id == 1
+    assert duplicate.notes[0].score == other.notes[0].score
+    let missing = std.json.decode<Route>(brain_route(idx, "decision", "dem"))?
+    assert missing.notes.is_empty() && missing.tags.is_empty()
+    let unrelated = std.json.decode<Route>(brain_route(idx, "unrelated", "demo"))?
+    assert unrelated.notes.is_empty() && unrelated.tags.is_empty()
+    let empty = std.json.decode<Route>(brain_route(idx, "", "demo"))?
+    assert empty.notes.is_empty() && empty.tags.is_empty()
+    let long_task = "decision "
+    for i in 0..62u64 { long_task.push("unknown${i} ") }
+    long_task.push("beacon signal")
+    let capped = std.json.decode<Route>(brain_route(idx, long_task, "demo"))?
+    assert capped.notes[0].matched_terms.len() == 2 && capped.notes[0].matched_terms[1] == "beacon"
+}
+
+test "retrieval after rename, tag removal, project move, deletion and reopen matches a clean rebuild" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("retrieval")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        let expected = crimson_note.store.Book { next: 3, pages: [
+            crimson_note.store.Page { id: 1, parent: 0, rev: 1, title: "Anchor", content: "#demo" },
+            crimson_note.store.Page { id: 2, parent: 0, rev: 1, title: "Legacy", content: "signal #retired #demo" }
+        ] }
+        assert crimson_note.store.save(path, expected)
+        // The last pass reopens the deleted state without writing anything.
+        for stage in 0..6u64 {
+            if stage == 1 {
+                assert crimson_note.store.change(path, "PUT", 2, r#"{"title":"Renewed"}"#, 1).status == "200 OK"
+                expected.pages[1].title = "Renewed"
+                expected.pages[1].rev = 2
+            } else if stage == 2 {
+                assert crimson_note.store.change(path, "PUT", 2, r#"{"content":"signal #demo"}"#, 2).status == "200 OK"
+                expected.pages[1].content = "signal #demo"
+                expected.pages[1].rev = 3
+            } else if stage == 3 {
+                assert crimson_note.store.change(path, "PUT", 2, r#"{"content":"signal #demo-next"}"#, 3).status == "200 OK"
+                expected.pages[1].content = "signal #demo-next"
+                expected.pages[1].rev = 4
+            } else if stage == 4 {
+                assert crimson_note.store.change(path, "DELETE", 2, "", 4).status == "200 OK"
+                let _ = expected.pages.pop()?
+            }
+            let .Some(book) = crimson_note.store.load(path) else { assert false; return }
+            let actual = crimson_note.index.build(book)
+            let clean = crimson_note.index.build(expected)
+            let query = "anchor legacy renewed retired signal"
+            assert search(actual, query) == search(clean, query)
+            assert brain_route(actual, query, "demo") == brain_route(clean, query, "demo")
+            assert brain_route(actual, query, "demo-next") == brain_route(clean, query, "demo-next")
+            assert (search(actual, "legacy") == "[]") == (stage >= 1)
+            assert (search(actual, "retired") == "[]") == (stage >= 2)
+            let original = std.json.decode<Route>(brain_route(actual, "signal", "demo"))?
+            let moved = std.json.decode<Route>(brain_route(actual, "signal", "demo-next"))?
+            assert original.notes.is_empty() == (stage >= 3)
+            assert moved.notes.is_empty() == (stage != 3)
+            if stage == 3 { assert moved.notes[0].rev == 4 && moved.notes[0].title == "Renewed" }
+            if stage >= 4 { assert search(actual, "renewed signal") == "[]" }
+        }
+    }
 }

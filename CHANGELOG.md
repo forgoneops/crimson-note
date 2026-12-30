@@ -1,5 +1,12 @@
 # Changes
 
+## 3.1.0
+
+- Serialize HTTP and MCP edits, persist retry receipts and reject stale revisions.
+- Mirror notes as Markdown with YAML metadata, refresh visible workspaces on change and protect owner-locked pages.
+- Repair missing and ambiguous wikilinks by source revision and byte offset. Never pick a duplicate by file order.
+- Scope routing to exact project tags and return terms, field, source line and revision.
+
 ## 3.0.0
 
 - Route a task using a weighted inverted index across titles, headings, tags, links and body text. Excerpts are bounded and ties resolve by page ID.

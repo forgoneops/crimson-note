@@ -9,6 +9,8 @@ struct Args {
     title: str = ""
     content: str = ""
     id: u64 = 0
+    rev: u64 = 0
+    request_id: str = ""
 }
 
 priv fn bad(reason: str) -> crimson_note.store.Reply {
@@ -30,14 +32,14 @@ priv fn valid(name: str, raw: str) -> bool fails { std.json.Bad } {
         let key = std.text.from_utf8_slice(field.key_raw) ?? ""
         let allowed = match name {
             "brain_route" => key == "task" || key == "project"
-            "brain_today" => key == "append"
-            "brain_capture" => key == "title" || key == "content"
+            "brain_today" => key == "append" || key == "request_id"
+            "brain_capture" => key == "title" || key == "content" || key == "request_id" || key == "id" || key == "rev"
             "brain_search" => key == "query"
             "brain_graph" => key == "id"
             _ => false
         }
         if !allowed || !seen.insert(key.clone()) { return false }
-        if key == "id" {
+        if key == "id" || key == "rev" {
             if field.value.as_u64()? == 0 { return false }
         } else if key != "project" && field.value.as_str()?.trim().is_empty() { return false }
     }
@@ -47,20 +49,36 @@ priv fn valid(name: str, raw: str) -> bool fails { std.json.Bad } {
 pub fn run(path: str, name: str, raw: str) -> crimson_note.store.Reply needs { std.sys.Fs, std.sys.Clock } {
     if !(valid(name, raw) ?? false) { return bad("Check tool argument names, values and types") }
     let a = std.json.decode<Args>(raw) catch { std.json.Bad { .. } => return bad("Expected a tool argument object") }
-    if name == "brain_today" {
-        let now = std.sys.Clock.wall()
-        let local = std.time.local(now) ?? std.time.utc(now)
-        return crimson_note.store.journal(path, std.time.format_date(local.date), a.append.trim())
-    }
-    if name == "brain_capture" {
-        if a.content.trim().is_empty() { return bad("Provide content with optional inline #tags and [[links]]") }
-        let title = a.title.trim()
-        if title.is_empty() || std.text.lower(title) == "inbox" {
-            return crimson_note.store.journal(path, "Inbox", a.content.trim())
+    if name == "brain_today" || name == "brain_capture" {
+        if a.request_id.len() > 256 { return bad("request_id exceeds 256 bytes") }
+        // Canonical arguments survive key reordering. Do not include today's date:
+        // a retry after midnight must retrieve yesterday's committed response.
+        let op = crimson_note.store.Mutation { method: "JOURNAL", agent: true, request_id: a.request_id.clone() }
+        if !a.request_id.is_empty() { op.fingerprint = "${name}:${std.json.encode(a)}" }
+        if name == "brain_today" {
+            if !a.request_id.is_empty() && a.append.is_empty() { return bad("request_id requires append") }
+            let now = std.sys.Clock.wall()
+            let local = std.time.local(now) ?? std.time.utc(now)
+            op.journal = std.time.format_date(local.date)
+            op.append = a.append.trim()
+        } else {
+            if a.content.trim().is_empty() { return bad("Provide content with optional inline #tags and [[links]]") }
+            let title = a.title.trim()
+            if a.id != 0 || a.rev != 0 {
+                if a.id == 0 || !title.is_empty() { return bad("To replace content, supply id and rev without title") }
+                op.method = "PUT"
+                op.id = a.id
+                op.expected = a.rev
+                op.payload = "{\"content\":${std.json.encode(a.content)}}"
+            } else if title.is_empty() || std.text.lower(title) == "inbox" {
+                op.journal = "Inbox"
+                op.append = a.content.trim()
+            } else {
+                op.method = "POST"
+                op.payload = "{\"title\":${std.json.encode(title)},\"content\":${std.json.encode(a.content)}}"
+            }
         }
-        let text = std.json.encode(a.content)
-        let payload = "{\"title\":${std.json.encode(title)},\"content\":${text}}"
-        return crimson_note.store.change(path, "POST", 0, payload, 0)
+        return crimson_note.store.mutate(path, move op)
     }
     let .Some(book) = crimson_note.store.load(path) else { return crimson_note.store.error("500 Internal Server Error", "Cannot read workspace") }
     if name == "brain_graph" {

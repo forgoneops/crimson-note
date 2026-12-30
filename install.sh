@@ -51,7 +51,7 @@ else
     program="$work/crimson-note"
     "$compiler" build -o "$program"
 fi
-[ "$("$program" version)" = 'CrimsonNote 3.0.0' ] || { printf 'Unexpected binary version.\n' >&2; exit 1; }
+[ "$("$program" version)" = 'CrimsonNote 3.1.0' ] || { printf 'Unexpected binary version.\n' >&2; exit 1; }
 if [ "$mode" = --ci ]; then exit 0; fi
 mkdir -p "$bin"
 stage=$(mktemp "$bin/.crimson-note.XXXXXXXX")

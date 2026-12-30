@@ -8,12 +8,26 @@ pub struct Page {
     pub title: str
     pub content: str
     pub status: str = "Backlog"
+    pub owner_locked: bool = false
+}
+
+@derive(std.Json)
+struct Receipt {
+    key: str
+    payload: str
+    status: str
+    page: Page
+    history: u64
+    length: u64
 }
 
 @derive(std.Json)
 pub struct Book {
     pub next: u64
     pub pages: Vec<Page>
+    pub generation: u64 = 0
+    receipts: Vec<Receipt> = []
+    history: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -23,6 +37,7 @@ struct Edit {
     parent: Option<u64> = .None
     rev: Option<u64> = .None
     status: Option<str> = .None
+    owner_locked: Option<bool> = .None
 }
 
 pub struct Reply {
@@ -49,7 +64,10 @@ priv fn valid_page(p: Page) -> bool {
 
 // Follow parent links without recursion. Each path must reach the root.
 priv fn valid(book: Book) -> bool {
-    if book.next == 0 || book.next > 9007199254740991 { return false }
+    if book.generation >= 9007199254740991 || book.next == 0 || book.next > 9007199254740991 { return false }
+    for r in book.receipts {
+        if r.history >= book.history.len() || r.length > book.history[r.history].len() || !book.history[r.history].is_char_boundary(r.length) { return false }
+    }
     let links = Map.new<u64, u64>()
     for page in book.pages {
         if !valid_page(page) || page.id >= book.next || links.contains(page.id) || page.rev >= 9007199254740991 { return false }
@@ -77,10 +95,102 @@ pub fn load(path: str) -> Option<Book> needs { std.sys.Fs } {
     .Some(move book)
 }
 
-pub fn save(path: str, book: Book) -> bool needs { std.sys.Fs } {
-    let text = std.json.encode(book)
-    std.sys.Fs.write_durable(path, text, .Stable) catch { std.sys.IoError { .. } => return false }
+// pages.json is authoritative. A small, durable marker doubles as the polling
+// cursor and a redo record if publication stops between two atomic renames.
+@derive(std.Json, Copy)
+struct Stamp {
+    rev: u64
+    pending: bool = false
+    deleted: u64 = 0
+}
+
+priv fn stamp(path: str) -> Stamp needs { std.sys.Fs } {
+    let missing = Stamp { rev: 0, pending: true }
+    let raw = std.sys.Fs.read_text("${path}.changes") ?? return missing
+    std.json.decode<Stamp>(raw) ?? missing
+}
+
+priv fn vault(path: str) -> str { std.path.join(std.path.parent(path) ?? ".", "vault") }
+
+// Adopt only an empty directory. Never claim a pre-existing Markdown export.
+priv fn prepare(path: str) -> bool needs { std.sys.Fs } {
+    let dir = vault(path)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    let info = std.sys.Fs.lstat(dir) ?? return false
+    if info.kind != .Dir { return false }
+    if !(std.sys.Fs.exists("${path}.changes") ?? return false) {
+        let entries = std.sys.Fs.list(dir) ?? return false
+        if !entries.is_empty() { return false }
+    }
     true
+}
+
+priv fn mirror(path: str, book: Book, changed: Set<u64>, deleted: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = vault(path)
+    for p in book.pages {
+        if changed.len() > 0 && !changed.contains(p.id) { continue }
+        let file = std.path.join(dir, "page-${p.id}.md")
+        let tags = crimson_note.graph.tags(p.content)
+        let text = "---\nid: ${p.id}\ntitle: ${std.json.encode(p.title)}\nparent: ${p.parent}\nstatus: ${std.json.encode(p.status)}\nrev: ${p.rev}\ntags: ${std.json.encode(tags)}\nowner_locked: ${p.owner_locked}\n---\n\n${p.content}\n"
+        std.sys.Fs.write_durable(file, text, .Stable)?
+    }
+    if deleted != 0 && index(book, deleted) == book.pages.len() {
+        let target = std.path.join(dir, "page-${deleted}.md")
+        if std.sys.Fs.exists(target)? { std.sys.Fs.remove(target)? }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    std.sys.Fs.write_durable("${path}.changes", std.json.encode(Stamp { rev: book.generation }), .Stable)?
+}
+
+priv fn recover(path: str, book: Book) -> bool needs { std.sys.Fs } {
+    let state = stamp(path)
+    let absent = !(std.sys.Fs.exists(vault(path)) ?? false)
+    if !prepare(path) { return false }
+    if absent || state.pending || state.rev != book.generation {
+        if !(std.sys.Fs.exists("${path}.changes") ?? false) {
+            std.sys.Fs.write_durable("${path}.changes", std.json.encode(state), .Stable) catch { std.sys.IoError { .. } => return false }
+        }
+        mirror(path, book, Set.new<u64>(), state.deleted) catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+priv fn commit(path: str, book: Book, changed: Set<u64>, deleted: u64) -> Reply needs { std.sys.Fs } {
+    let marker = Stamp { rev: book.generation, pending: true, deleted: deleted }
+    let failed = error("500 Internal Server Error", "Could not confirm save. Check disk and permissions.")
+    if !prepare(path) { return error("500 Internal Server Error", "Cannot claim an existing or inaccessible Markdown vault") }
+    std.sys.Fs.write_durable("${path}.changes", std.json.encode(marker), .Stable) catch { std.sys.IoError { .. } => return failed }
+    std.sys.Fs.write_durable(path, std.json.encode(book), .Stable) catch { std.sys.IoError { .. } => return failed }
+    mirror(path, book, changed, deleted) catch { std.sys.IoError { .. } =>
+        return error("503 Service Unavailable", "Page committed; Markdown sync pending. Fix vault permissions before retrying with the same request_id.") }
+    Reply { status: "200 OK", body: "{}" }
+}
+
+// Creation only. A stale whole-book save can never replace an existing notebook.
+// Blood lock_path locks a stable sibling sentinel, not the replaceable JSON inode.
+pub fn save(path: str, book: Book) -> bool needs { std.sys.Fs } {
+    let held = std.sys.Fs.lock_path(path) ?? return false
+    defer std.sys.Fs.Lock.release(move held)
+    if (std.sys.Fs.exists(path) ?? true) || (std.sys.Fs.exists("${path}.changes") ?? true) || !valid(book) { return false }
+    commit(path, book, Set.new<u64>(), 0).status == "200 OK"
+}
+
+pub fn initialize(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) && save(path, crimson_note.blueprint.seed()) { return true }
+    let held = std.sys.Fs.lock_path(path) ?? return false
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(book) = load(path) else { return false }
+    recover(path, book)
+}
+
+pub fn changes(path: str, since: str) -> Reply needs { std.sys.Fs } {
+    let state = stamp(path)
+    if state.pending {
+        if !initialize(path) { return error("503 Service Unavailable", "Workspace sync pending") }
+        state = stamp(path)
+    }
+    let changed = since != "${state.rev}"
+    Reply { status: "200 OK", body: "{\"rev\":${state.rev},\"changed\":${changed}}" }
 }
 
 pub fn search(book: Book, term: str) -> str {
@@ -95,44 +205,149 @@ pub fn search(book: Book, term: str) -> str {
     "[${std.text.join(hits, ",")}]"
 }
 
-// Each request edits a private snapshot. Only a validated snapshot reaches disk.
-pub fn change(path: str, method: str, id: u64, payload: str, expected: u64) -> Reply needs { std.sys.Fs } {
-    let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => return error("503 Service Unavailable", "Cannot lock workspace") }
-    defer std.sys.Fs.Lock.release(move held)
-    let .Some(book) = load(path) else { return error("500 Internal Server Error", "Cannot read workspace") }
-    return apply(path, move book, method, id, payload, expected)
+pub struct Mutation {
+    pub method: str
+    pub id: u64 = 0
+    pub expected: u64 = 0
+    pub payload: str = ""
+    pub journal: str = ""
+    pub append: str = ""
+    pub agent: bool = false
+    pub request_id: str = ""
+    pub fingerprint: str = ""
 }
 
-// The read, append and durable replacement must share a single lock across clients.
-pub fn journal(path: str, title: str, append: str) -> Reply needs { std.sys.Fs } {
-    let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => return error("503 Service Unavailable", "Cannot lock workspace") }
-    defer std.sys.Fs.Lock.release(move held)
-    let .Some(book) = load(path) else { return error("500 Internal Server Error", "Cannot read workspace") }
-    let page = Page { id: 0, parent: 0, rev: 0, title: title.clone(), content: "" }
-    for p in book.pages {
-        if std.text.lower(p.title.trim()) != std.text.lower(title) { continue }
-        if page.id != 0 { return error("409 Conflict", "Resolve duplicate journal titles before continuing") }
-        page = p.clone()
+@derive(std.Json, Copy)
+struct Repair {
+    id: u64
+    rev: u64
+    offset: u64
+    choice: u64 = 0
+}
+
+priv fn repair(book: Book, mut op: Mutation) -> bool {
+    let fix = std.json.decode<Repair>(op.payload) ?? return false
+    let pos = index(book, fix.id)
+    if pos == book.pages.len() || book.pages[pos].rev != fix.rev { return false }
+    let ids = crimson_note.graph.titles(book)
+    let base = 0u64
+    let fenced = false
+    let number = 0u64
+    for line in book.pages[pos].content.split("\n") {
+        number += 1
+        for m in crimson_note.graph.marks(line, mut fenced) {
+            if m.tag || base + m.start != fix.offset { continue }
+            let link = crimson_note.graph.resolve(ids, book.pages[pos], line, number, base, m)
+            if link.kind == "missing" && fix.choice == 0 && link.pin == 0 {
+                op.method = "POST"
+                op.payload = "{\"title\":${std.json.encode(link.target)}}"
+                return true
+            }
+            if link.kind != "ambiguous" || !link.candidates.contains(fix.choice) { return false }
+            let pin = "${link.target} @id:${fix.choice}"
+            let text = book.pages[pos].content.clone()
+            let next = "${text[0..link.offset]}[[${pin}]]${text[link.end..text.len()]}"
+            op.method = "PUT"
+            op.id = fix.id
+            op.expected = fix.rev
+            op.payload = "{\"content\":${std.json.encode(next)}}"
+            return true
+        }
+        base += line.len() + 1
     }
-    if append.is_empty() { return Reply { status: "200 OK", body: std.json.encode(page) } }
-    if !page.content.is_empty() && !page.content.ends_with("\n") { page.content.push("\n") }
-    page.content.push(append)
-    let method = if page.id == 0 { "POST" } else { "PUT" }
-    let payload = "{\"title\":${std.json.encode(page.title)},\"content\":${std.json.encode(page.content)}}"
-    apply(path, move book, method, page.id, payload, page.rev)
+    false
 }
 
-priv fn apply(path: str, move book: Book, method: str, id: u64, payload: str, expected: u64) -> Reply needs { std.sys.Fs } {
+pub fn change(path: str, method: str, id: u64, payload: str, expected: u64) -> Reply needs { std.sys.Fs } {
+    mutate(path, Mutation { method: method.clone(), id: id, payload: payload.clone(), expected: expected })
+}
+
+// Consecutive appends share one immutable prefix history. A rewrite starts
+// a new history so retries still work after an owner edit or a deletion.
+priv fn remember(mut book: Book, pos: u64, op: Mutation, status: str) {
+    let page = book.pages[pos].clone()
+    let slot = book.history.len()
+    let i = book.receipts.len()
+    while i > 0 {
+        i -= 1
+        if book.receipts[i].page.id != page.id { continue }
+        let prior = book.receipts[i].history
+        if page.content.starts_with(book.history[prior]) { slot = prior }
+        break
+    }
+    let length = page.content.len()
+    if slot == book.history.len() { book.history.push(page.content.clone()) }
+    else { book.history[slot] = page.content.clone() }
+    page.content = ""
+    book.receipts.push(Receipt { key: op.request_id.clone(), payload: op.fingerprint.clone(), status: status.clone(),
+        page: move page, history: slot, length: length })
+}
+
+// Both transports enter here. No caller supplies a cached Book or a computed append.
+pub fn mutate(path: str, move op: Mutation) -> Reply needs { std.sys.Fs } {
+    let held = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => return error("503 Service Unavailable", "Cannot lock workspace") }
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(book) = load(path) else { return error("500 Internal Server Error", "Cannot read workspace") }
+    if !recover(path, book) { return error("503 Service Unavailable", "Cannot sync Markdown vault") }
+    if !op.request_id.is_empty() {
+        for receipt in book.receipts {
+            if receipt.key != op.request_id { continue }
+            if receipt.payload != op.fingerprint { return error("409 Conflict", "request_id conflict: different payload") }
+            let original = receipt.page.clone()
+            original.content = book.history[receipt.history][0..receipt.length].clone()
+            return Reply { status: receipt.status.clone(), body: std.json.encode(original) }
+        }
+    }
+    if op.method == "REPAIR" && !repair(book, mut op) {
+        return error("409 Conflict", "Link or source changed. Refresh workspace health.")
+    }
+    if op.method == "JOURNAL" {
+        let page = Page { id: 0, parent: 0, rev: 0, title: op.journal.clone(), content: "" }
+        for p in book.pages {
+            if std.text.lower(p.title.trim()) != std.text.lower(op.journal) { continue }
+            if page.id != 0 { return error("409 Conflict", "Resolve duplicate journal titles before continuing") }
+            page = p.clone()
+        }
+        if op.append.is_empty() { return Reply { status: "200 OK", body: std.json.encode(page) } }
+        if !page.content.is_empty() && !page.content.ends_with("\n") { page.content.push("\n") }
+        page.content.push(op.append)
+        op.method = if page.id == 0 { "POST" } else { "PUT" }
+        op.id = page.id
+        op.expected = page.rev
+        op.payload = "{\"title\":${std.json.encode(page.title)},\"content\":${std.json.encode(page.content)}}"
+    }
+    let id = op.id
+    let expected = op.expected
+    let changed = Set.new<u64>()
+    let deleted = 0u64
     let n = book.pages.len()
     let pos = index(book, id)
-    let create = method == "POST"
+    let create = op.method == "POST"
     if !create && pos == n { return error("404 Not Found", "Page not found") }
     let conflict = "Page changed elsewhere. Copy your edits before reloading."
-    let result = if method == "DELETE" {
+    if op.agent && op.journal.is_empty() {
+        if !create && book.pages[pos].owner_locked { return error("403 Forbidden", "owner_locked: only the owner can edit this page") }
+        if !create && expected == 0 { return error("428 Precondition Required", "Supply the current rev") }
+        if create {
+            let title = std.json.decode<Edit>(op.payload) ?? return error("400 Bad Request", "Invalid capture")
+            if title.title is .Some(name) {
+                for p in book.pages {
+                    if p.owner_locked && std.text.lower(p.title.trim()) == std.text.lower(name.trim()) {
+                        return error("403 Forbidden", "owner_locked: use Inbox or Daily to suggest a change")
+                    }
+                }
+            }
+        }
+    }
+    let needs_revision = false
+    let result = if op.method == "DELETE" {
+        deleted = id
+        let _ = changed.insert(id)
         if expected != 0 && expected != book.pages[pos].rev { return error("409 Conflict", conflict) }
         let parent = book.pages[pos].parent
         for i in 0..n {
             if book.pages[i].parent == id {
+                let _ = changed.insert(book.pages[i].id)
                 book.pages[i].parent = parent
                 book.pages[i].rev = book.pages[i].rev + 1
             }
@@ -141,26 +356,38 @@ priv fn apply(path: str, move book: Book, method: str, id: u64, payload: str, ex
         let _ = book.pages.pop() ?? return error("500 Internal Server Error", "Delete failed")
         "{\"deleted\":${id}}"
     } else {
-        let edit = std.json.decode<Edit>(payload) catch { std.json.Bad { .. } => return error("400 Bad Request", "Invalid page JSON") }
+        let edit = std.json.decode<Edit>(op.payload) catch { std.json.Bad { .. } => return error("400 Bad Request", "Invalid page JSON") }
         if create {
+            let dest = std.path.join(vault(path), "page-${book.next}.md")
+            if std.sys.Fs.exists(dest) ?? true { return error("409 Conflict", "Markdown destination already exists") }
             book.pages.push(Page { id: book.next, parent: 0, rev: 1, title: "Untitled", content: "" })
             book.next = book.next + 1
         } else {
             if expected != 0 && expected != book.pages[pos].rev { return error("409 Conflict", conflict) }
+            needs_revision = expected == 0 && edit.rev.is_none()
             if edit.rev is .Some(revision) {
                 if revision != book.pages[pos].rev { return error("409 Conflict", conflict) }
             }
             book.pages[pos].rev = book.pages[pos].rev + 1
         }
+        let _ = changed.insert(book.pages[pos].id)
+        if edit.owner_locked is .Some(locked) { book.pages[pos].owner_locked = locked }
         if edit.status is .Some(status) { book.pages[pos].status = status.clone() }
         if edit.title is .Some(title) { book.pages[pos].title = title.trim() }
         if edit.content is .Some(content) { book.pages[pos].content = content.clone() }
         if edit.parent is .Some(parent) { book.pages[pos].parent = parent }
         std.json.encode(book.pages[pos])
     }
+    book.generation += 1
     if !valid(book) { return error("422 Unprocessable Entity", "Check status, title, size and parent. A page cannot contain itself.") }
-    if !save(path, book) { return error("500 Internal Server Error", "Could not save. Check disk and permissions.") }
-    Reply { status: if create { "201 Created" } else { "200 OK" }, body: move result }
+    if needs_revision { return error("428 Precondition Required", "Supply rev or If-Match") }
+    let status = if create { "201 Created" } else { "200 OK" }
+    if !op.request_id.is_empty() {
+        remember(mut book, pos, op, status)
+    }
+    let saved = commit(path, book, changed, deleted)
+    if saved.status != "200 OK" { return saved }
+    Reply { status: move status, body: move result }
 }
 
 test "seed tree and case-insensitive body search" {
@@ -170,4 +397,79 @@ test "seed tree and case-insensitive body search" {
     assert search(book, "missing word") == "[]"
     book.pages[1].parent = 3
     assert !valid(book)
+}
+
+test "independent stale snapshots preserve distinct edits and reject a stale same-page replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("writers")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        assert initialize(path)
+        let .Some(a) = load(path) else { assert false; return }
+        let .Some(b) = load(path) else { assert false; return }
+        assert change(path, "PUT", a.pages[0].id, r#"{"content":"first"}"#, a.pages[0].rev).status == "200 OK"
+        assert change(path, "PUT", b.pages[1].id, r#"{"content":"second"}"#, b.pages[1].rev).status == "200 OK"
+        assert change(path, "PUT", b.pages[0].id, r#"{"content":"stale"}"#, b.pages[0].rev).status == "409 Conflict"
+        assert change(path, "PUT", 1, r#"{"content":"blind"}"#, 0).status.starts_with("428")
+        assert !save(path, b)
+        let .Some(after) = load(path) else { assert false; return }
+        assert after.pages[0].content == "first" && after.pages[1].content == "second"
+        assert after.generation == 2 && after.pages[0].rev == 2 && after.pages[1].rev == 2
+    }
+}
+
+test "mirror metadata, reparent, interrupted sync recovery and deletion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mirror")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        let file = std.path.join(vault(path), "page-2.md")
+        let child = std.path.join(vault(path), "page-3.md")
+        assert initialize(path)
+        assert change(path, "PUT", 2, r#"{"title":"A: \"note\"","content":"Snow #Field #field `#skip`\n```\n#hidden\n```","owner_locked":true}"#, 1).status == "200 OK"
+        let text = std.sys.Fs.read_text(file)?
+        assert text.starts_with("---\nid: 2\ntitle: \"A: \\\"note\\\"\"\n")
+        assert text.contains("status: \"In Progress\"\nrev: 2\ntags: [\"#field\"]\nowner_locked: true\n---\n\nSnow")
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.write_durable("${path}.changes", r#"{"rev":1,"pending":true}"#, .Stable)?
+        assert initialize(path) && std.sys.Fs.read_text(file)? == text
+        assert change(path, "DELETE", 2, "", 2).status == "200 OK"
+        assert !std.sys.Fs.exists(file)?
+        let updated = std.sys.Fs.read_text(child)?
+        assert updated.contains("parent: 0") && updated.contains("rev: 2")
+    }
+}
+
+
+test "existing unmanaged Markdown is never replaced during first open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("unmanaged")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        std.sys.Fs.make_dir_all(vault(path))?
+        let file = std.path.join(vault(path), "page-1.md")
+        std.sys.Fs.write_durable(file, "Keep me", .Stable)?
+        assert !initialize(path) && std.sys.Fs.read_text(file)? == "Keep me"
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "receipts share append prefixes and survive owner edits and deletion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prefix")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        assert save(path, Book { next: 1, pages: [] })
+        let first = r#"{"content":"雪","request_id":"first"}"#
+        let original = crimson_note.brain.run(path, "brain_capture", first)
+        assert crimson_note.brain.run(path, "brain_capture", r#"{"content":"Sun","request_id":"second"}"#).status == "200 OK"
+        let .Some(book) = load(path) else { assert false; return }
+        assert book.history.len() == 1 && book.history[0] == "雪\nSun"
+        assert change(path, "PUT", 1, r#"{"content":"Rewritten"}"#, 2).status == "200 OK"
+        assert crimson_note.brain.run(path, "brain_capture", r#"{"content":"Moon","request_id":"third"}"#).status == "200 OK"
+        assert change(path, "DELETE", 1, "", 4).status == "200 OK"
+        assert crimson_note.brain.run(path, "brain_capture", first).body == original.body
+        let .Some(after) = load(path) else { assert false; return }
+        assert after.pages.is_empty() && after.history.len() == 2
+    }
 }

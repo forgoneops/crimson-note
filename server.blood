@@ -26,11 +26,20 @@ priv fn route(file: str, req: Header, body: str) -> str needs { std.sys.Fs, std.
     let url = req.target.clone()
     let expected = req.rev
     let path = url.split("?")[0].clone()
+    if method == "GET" && path == "/api/changes" {
+        let reply = crimson_note.store.changes(file, parameter(url, "since"))
+        return json(reply.status, reply.body)
+    }
+    if method == "POST" && path == "/api/repair" {
+        let reply = crimson_note.store.change(file, "REPAIR", 0, body, 0)
+        return json(reply.status, reply.body)
+    }
     if path.starts_with("/api/brain/") {
         let name = match path {
             "/api/brain/route" => "brain_route"
             "/api/brain/prime" => "brain_prime"
             "/api/brain/lint" => "brain_lint"
+            "/api/brain/capture" => "brain_capture"
             "/api/brain/today" => "brain_today"
             _ => return json("404 Not Found", r#"{"error":"Unknown brain tool"}"#)
         }
@@ -40,7 +49,7 @@ priv fn route(file: str, req: Header, body: str) -> str needs { std.sys.Fs, std.
                 let term = if task.is_empty() { query(url) } else { task.clone() }
                 "{\"task\":${std.json.encode(term)},\"project\":${std.json.encode(parameter(url, "project"))}}"
             } else { "{}" }
-        } else if method == "POST" && (name == "brain_today" || name == "brain_route") { body.clone() }
+        } else if method == "POST" && (name is "brain_today" | "brain_capture" | "brain_route") { body.clone() }
         else { return json("405 Method Not Allowed", "{}") }
         let reply = crimson_note.brain.run(file, name, args)
         return json(reply.status, reply.body)
@@ -258,5 +267,48 @@ test "legacy page defaults, validated board updates and stale revisions" {
         assert route(path, req, r#"{"status":"Lost"}"#).contains("422 Unprocessable")
         let .Some(book) = crimson_note.store.load(path) else { assert false; return }
         assert book.pages[0].status == "Done" && book.pages[0].content == "original" && book.pages[0].rev == 3
+    }
+}
+
+test "revision-checked link repairs create once, pin one candidate and preserve source offsets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("repair")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        let book = crimson_note.blueprint.seed()
+        book.pages[0].content = "[[Unwritten]] [[Plan]]"
+        book.pages[1].title = "Plan"
+        book.pages[2].title = "PLAN"
+        assert crimson_note.store.save(path, book)
+        let req = Header { method: "POST", target: "/api/repair", size: 0, rev: 0 }
+        let create = r#"{"id":1,"rev":1,"offset":0}"#
+        assert route(path, req, create).contains("201 Created")
+        assert route(path, req, create).contains("409 Conflict")
+        assert route(path, req, r#"{"id":1,"rev":1,"offset":14,"choice":4}"#).contains("409 Conflict")
+        assert route(path, req, r#"{"id":1,"rev":1,"offset":14,"choice":3}"#).contains("200 OK")
+        assert route(path, req, r#"{"id":1,"rev":1,"offset":14,"choice":2}"#).contains("409 Conflict")
+        let .Some(after) = crimson_note.store.load(path) else { assert false; return }
+        assert after.pages[0].content == "[[Unwritten]] [[Plan @id:3]]"
+        assert crimson_note.graph.query(after, 2) == "[]"
+        assert crimson_note.graph.query(after, 3).contains("Field journal")
+        assert crimson_note.graph.markdown(after, after.pages[0]).ends_with("[Unwritten](page-7.md) [Plan @id:3](page-3.md)")
+    }
+}
+
+test "external capture advances the HTTP cursor only once and a failed edit does not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cursor")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let path = std.path.join(tmp.path(), "pages.json")
+        assert crimson_note.store.initialize(path)
+        let poll = Header { method: "GET", target: "/api/changes?since=0", size: 0, rev: 0 }
+        assert route(path, poll, "").contains("\"changed\":false")
+        let args = r#"{"content":"Synced","request_id":"event"}"#
+        assert crimson_note.brain.run(path, "brain_capture", args).status.starts_with("201")
+        assert route(path, poll, "").contains("\"changed\":true")
+        assert crimson_note.brain.run(path, "brain_capture", args).status.starts_with("201")
+        assert crimson_note.store.change(path, "PUT", 1, "{}", 20).status.starts_with("409")
+        poll.target = "/api/changes?since=1"
+        assert route(path, poll, "").contains("\"changed\":false")
     }
 }

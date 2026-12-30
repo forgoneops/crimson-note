@@ -1,6 +1,9 @@
 /crimson-note
 /pages.json
 /pages.json.lock
+/.pages.json.lock
+/pages.json.changes
+/vault/
 /MISSION*.txt
 .blood/
 *.tmp
